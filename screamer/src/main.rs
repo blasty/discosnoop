@@ -45,9 +45,14 @@ struct Cli {
     #[arg(long, default_value = "http://127.0.0.1:8081")]
     server: String,
 
-    /// Input device name; the system default if unset.
+    /// Input device name; the backend's default if unset.
     #[arg(long)]
     device: Option<String>,
+
+    /// Audio backend to use. Defaults to PulseAudio when a sound server is running
+    /// (which covers PipeWire), else ALSA. `list-devices` shows what's available.
+    #[arg(long)]
+    backend: Option<String>,
 
     /// The secret key. Prefer SCREAMER_KEY — a key in argv is visible in `ps`.
     #[arg(
@@ -131,7 +136,7 @@ fn stream(cli: &Cli) -> Result<()> {
     // it. Discord holding the device is the common case: without this ordering, screamer
     // steals the slug, fails to open the mic, exits, and leaves nobody streaming.
     let (tx, rx) = mpsc::channel::<Vec<i16>>();
-    let _device = capture::start(cli.device.as_deref(), tx).context(
+    let _device = capture::start(cli.device.as_deref(), cli.backend.as_deref(), tx).context(
         "could not open the microphone. Another app may be holding it exclusively \
          (Discord, a browser call) — close it, or pick another device with --list-devices",
     )?;

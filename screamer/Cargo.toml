@@ -11,7 +11,11 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
-cpal = "0.18.1"
+# `pulseaudio`: cpal's Pulse backend, which is pure Rust (the `pulseaudio` crate speaks
+# the native protocol over a socket) — no libpulse, no new build or runtime dependency.
+# It also covers PipeWire, via the pipewire-pulse compatibility server every modern
+# desktop ships. ALSA comes along regardless: cpal's Linux `alsa` dep is not optional.
+cpal = { version = "0.18.1", features = ["pulseaudio"] }
 discosnoop-proto = { workspace = true }
 getrandom = "0.4.3"
 opus2 = { workspace = true }

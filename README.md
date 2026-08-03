@@ -109,6 +109,31 @@ screamer requests **48 kHz** and fails with a clear message rather than resampli
 `list-devices` says which devices can do it, and why the others can't. Mono inputs are
 duplicated to stereo.
 
+### Backends
+
+On Linux screamer prefers **PulseAudio**, falling back to ALSA when no sound server is
+running. `--backend` overrides; `list-devices` shows every backend so you can name one.
+
+PulseAudio is preferred because it names devices usefully. ALSA enumerates its plugin
+*definitions*, so the same machine reports:
+
+```
+[PulseAudio]  ← default
+  USB Audio Analog Stereo (default) — 48kHz 2ch I16
+  C920 PRO HD Webcam Analog Stereo — 48kHz 2ch I16
+
+[ALSA]
+  Rate Converter Plugin Using Speex Resampler — unusable
+  Discard all samples (playback) or generate zero samples (capture) — 48kHz 2ch I16
+```
+
+It costs nothing: cpal's Pulse backend is pure Rust (native protocol over a socket), so
+there's no libpulse to install and no extra `.so` at runtime. It covers PipeWire too, via
+the pipewire-pulse server every modern desktop runs.
+
+ALSA comes along whether or not it's used — cpal's Linux `alsa` dependency isn't
+optional, which is also why screamer can't be a static musl binary.
+
 ## Keys and ids
 
 An id is `hex(argon2id(key))`: one-way, so it is safe in a config file, an allow-list,

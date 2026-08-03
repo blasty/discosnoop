@@ -105,14 +105,20 @@ jobs:
             fi
           done
 
+      # One archive per binary, named after it. The two ship to different targets and
+      # different people — a server operator wants discosnoop, someone with a microphone
+      # wants screamer — so a single `discosnoop-<target>.tar.gz` holding whichever
+      # binary that target happened to build is just a puzzle.
       - name: Package
         run: |
-          tar -czf discosnoop-${{ matrix.target }}.tar.gz \
-            -C target/${{ matrix.target }}/dist ${{ matrix.bins }}
+          for bin in ${{ matrix.bins }}; do
+            tar -czf "$bin-${{ matrix.target }}.tar.gz" \
+              -C target/${{ matrix.target }}/dist "$bin"
+          done
 
       - uses: softprops/action-gh-release@v3
         with:
-          files: discosnoop-${{ matrix.target }}.tar.gz
+          files: "*-${{ matrix.target }}.tar.gz"
 
   build-windows:
     name: x86_64-pc-windows-msvc
@@ -137,14 +143,14 @@ jobs:
       - name: Build
         run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc -p discosnoop -p screamer
 
+      # One zip per binary, same reasoning as the tar targets above.
       - name: Package
         run: |
-          New-Item -ItemType Directory package
           foreach ($name in @("discosnoop", "screamer")) {
-            Copy-Item "target/x86_64-pc-windows-msvc/dist/$name.exe" package/
+            Compress-Archive -Path "target/x86_64-pc-windows-msvc/dist/$name.exe" `
+              -DestinationPath "$name-x86_64-pc-windows-msvc.zip"
           }
-          Compress-Archive -Path package/*.exe -DestinationPath discosnoop-x86_64-pc-windows-msvc.zip
 
       - uses: softprops/action-gh-release@v3
         with:
-          files: discosnoop-x86_64-pc-windows-msvc.zip
+          files: "*-x86_64-pc-windows-msvc.zip"

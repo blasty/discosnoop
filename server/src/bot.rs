@@ -236,11 +236,14 @@ fn commands() -> Vec<CreateCommand> {
                 )
                 .required(true),
             )
-            .add_option(CreateCommandOption::new(
-                CommandOptionType::String,
-                "slug",
-                "Slug to broadcast at; defaults to the id itself",
-            )),
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "slug",
+                    "Slug to broadcast at, e.g. doskop",
+                )
+                .required(true),
+            ),
         CreateCommand::new("scream-disallow")
             .description("Revoke a screamer key")
             .default_member_permissions(Permissions::ADMINISTRATOR)
@@ -507,7 +510,9 @@ impl Bot {
         if let Err(e) = proto::validate_id(id) {
             return reply(ctx, cmd, format!("{e}"), true).await;
         }
-        let slug = opt_str(cmd, "slug").map(str::trim).unwrap_or(id);
+        let Some(slug) = opt_str(cmd, "slug").map(str::trim) else {
+            return reply(ctx, cmd, "Need a slug.", true).await;
+        };
 
         match self
             .registry

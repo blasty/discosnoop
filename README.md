@@ -47,7 +47,7 @@ discosnoop/
 | `/scream-bind <user> <slug>` | admins | Allow a user to scream, under a slug |
 | `/scream-unbind <user>` | admins | Revoke |
 | `/scream-bindings` | admins | List who may scream, and where |
-| `/scream-allow <id> [slug]` | admins | Allow a screamer key; slug defaults to the id |
+| `/scream-allow <id> <slug>` | admins | Allow a screamer key to broadcast at a slug |
 | `/scream-disallow <id>` | admins | Revoke a screamer key |
 
 **Bindings are the authorization list.** An unbound user cannot scream at all. The slug
@@ -98,7 +98,7 @@ screamer list-devices
 SCREAMER_KEY=… screamer --server https://sl0p.foo
 ```
 
-An admin runs `/scream-allow <id>` (or `PUT /api/users/<slug>`), and you're live. The
+An admin runs `/scream-allow <id> <slug>` (or `PUT /api/users/<slug>`), and you're live. The
 server resolves your key to a slug and tells you where you landed, so renaming a slug
 never means reconfiguring the client.
 

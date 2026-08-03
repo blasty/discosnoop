@@ -83,7 +83,11 @@ fn host(want: Option<&str>) -> Result<cpal::Host> {
 /// Open an input device and start feeding frames to `tx`.
 ///
 /// The returned stream must stay alive — dropping it stops capture.
-pub fn start(name: Option<&str>, backend: Option<&str>, tx: Sender<Vec<i16>>) -> Result<cpal::Stream> {
+pub fn start(
+    name: Option<&str>,
+    backend: Option<&str>,
+    tx: Sender<Vec<i16>>,
+) -> Result<cpal::Stream> {
     let host = host(backend)?;
     println!("backend: {}", host.id().name());
     let device = match name {
@@ -199,12 +203,16 @@ pub fn list_devices(backend: Option<&str>) -> Result<()> {
         match pick_config(&device) {
             Ok(c) => {
                 usable += 1;
-                println!("  {name}{star} — 48kHz {}ch {:?}", c.channels(), c.sample_format());
-            },
+                println!(
+                    "  {name}{star} — 48kHz {}ch {:?}",
+                    c.channels(),
+                    c.sample_format()
+                );
+            }
             Err(e) => {
                 unusable += 1;
                 println!("  {name}{star} — unusable: {}", e.root_cause());
-            },
+            }
         }
     }
     if usable + unusable == 0 {

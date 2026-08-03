@@ -1,0 +1,88 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# Cancel superseded runs on the same ref.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # screamer's cpal needs ALSA headers even though it prefers PulseAudio at
+      # runtime — cpal's Linux `alsa` dependency is not optional. libopus is compiled
+      # from source (opus2/bundled) and wants cmake, which ubuntu-latest already has.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Windows is a release target for both binaries but never built here otherwise,
+      # so this is where a WASAPI-only or MSVC-only breakage surfaces — before a tag,
+      # rather than during a release.
+      - name: Clippy
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  # The browser player is TypeScript compiled to the committed
+  # server/player/dist/player.js that build.rs bakes in when a host has no toolchain
+  # (the cross containers don't). Type-check it, run its tests, and confirm the
+  # committed build still regenerates from source — otherwise a release could ship a
+  # player.js that no longer matches player.ts, silently.
+  player:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server/player
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Install
+        run: npm ci
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Tests
+        run: node --test
+
+      - name: Committed build is fresh
+        run: |
+          npm run build
+          git diff --exit-code dist/player.js

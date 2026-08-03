@@ -220,3 +220,7 @@ See `deploy/`. `discosnoop.service` (a hardened `DynamicUser` unit with
 `StateDirectory=discosnoop`) and `nginx.conf`, which routes only `/scream/` and `/ws/`
 here and leaves everything else to the shellglass hub — same origin is what lets the
 terminal embed work with no CORS.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

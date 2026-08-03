@@ -1,7 +1,8 @@
 [package]
 name = "screamer"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+license.workspace = true
 
 # Deliberately none of the server's stack: no serenity, no songbird, no axum, no tokio.
 # cpal runs audio on its own thread, so a blocking WebSocket and an mpsc are enough.

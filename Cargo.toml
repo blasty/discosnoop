@@ -2,6 +2,10 @@
 resolver = "3"
 members = ["proto", "server", "screamer"]
 
+[workspace.package]
+license = "MIT"
+edition = "2024"
+
 # Shared by more than one member. Everything else stays in the member that needs it,
 # so `screamer` can't accidentally inherit the server's Discord stack.
 [workspace.dependencies]

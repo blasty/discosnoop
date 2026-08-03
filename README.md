@@ -112,19 +112,24 @@ duplicated to stereo.
 ### Backends
 
 On Linux screamer prefers **PulseAudio**, falling back to ALSA when no sound server is
-running. `--backend` overrides; `list-devices` shows every backend so you can name one.
+running. `--backend` overrides it, on either side of the subcommand, and applies to
+`list-devices` too — so what you see listed is what `--device` matches against.
 
-PulseAudio is preferred because it names devices usefully. ALSA enumerates its plugin
-*definitions*, so the same machine reports:
+PulseAudio is preferred because it names devices usefully, where ALSA enumerates its
+plugin *definitions*:
 
 ```
-[PulseAudio]  ← default
+$ screamer list-devices
+[PulseAudio]
   USB Audio Analog Stereo (default) — 48kHz 2ch I16
   C920 PRO HD Webcam Analog Stereo — 48kHz 2ch I16
 
+other backends: ALSA (--backend <name>)
+
+$ screamer list-devices --backend ALSA
 [ALSA]
-  Rate Converter Plugin Using Speex Resampler — unusable
   Discard all samples (playback) or generate zero samples (capture) — 48kHz 2ch I16
+  Rate Converter Plugin Using Speex Resampler — unusable: …
 ```
 
 It costs nothing: cpal's Pulse backend is pure Rust (native protocol over a socket), so

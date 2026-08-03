@@ -51,7 +51,10 @@ struct Cli {
 
     /// Audio backend to use. Defaults to PulseAudio when a sound server is running
     /// (which covers PipeWire), else ALSA. `list-devices` shows what's available.
-    #[arg(long)]
+    ///
+    // global: so it works on either side of the subcommand, and so `list-devices`
+    // can honour the same flag that `--device` will be resolved against.
+    #[arg(long, global = true)]
     backend: Option<String>,
 
     /// The secret key. Prefer SCREAMER_KEY — a key in argv is visible in `ps`.
@@ -82,7 +85,7 @@ enum Cmd {
         #[command(flatten)]
         id_salt: IdSaltArg,
     },
-    /// List input devices and whether each can do 48 kHz stereo.
+    /// List input devices on the chosen backend, or on `--backend` if given.
     ListDevices,
 }
 
@@ -118,7 +121,7 @@ fn main() -> Result<()> {
             println!("{}", proto::push_id_ext(&key, &id_salt.id_salt));
             return Ok(());
         }
-        Some(Cmd::ListDevices) => return capture::list_devices(),
+        Some(Cmd::ListDevices) => return capture::list_devices(cli.backend.as_deref()),
         None => {}
     }
 

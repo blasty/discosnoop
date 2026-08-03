@@ -173,56 +173,55 @@ fn pick_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig> {
     })
 }
 
-/// List every backend and its devices, marking the one `start` would choose.
+/// List the devices of one backend — the same one `start` would use, so what you see is
+/// what `--device` will be matched against.
 ///
-/// All backends, not just the chosen one: the usual reason to run this is that the
-/// default picked the wrong thing, and you can't pass `--backend` to something you
-/// can't see.
-pub fn list_devices() -> Result<()> {
-    let chosen = host(None).map(|h| h.id()).ok();
-    let mut any = false;
+/// Dumping every backend at once buried the usable devices under ALSA's plugin list, so
+/// the others are named on one line instead. `--backend` picks a different one.
+pub fn list_devices(backend: Option<&str>) -> Result<()> {
+    let h = host(backend)?;
+    let chosen = h.id();
+    println!("[{}]", chosen.name());
 
-    for id in cpal::available_hosts() {
-        let mark = if Some(id) == chosen { "  ← default" } else { "" };
-        println!("\n[{}]{mark}", id.name());
+    let default = h.default_input_device().map(|d| d.to_string());
+    let mut usable = 0;
+    let mut unusable = 0;
 
-        let Ok(h) = cpal::host_from_id(id) else {
-            println!("  (unavailable)");
-            continue;
+    for device in h.input_devices().context("listing devices")? {
+        let name = device.to_string();
+        let star = if Some(&name) == default.as_ref() {
+            " (default)"
+        } else {
+            ""
         };
-        let default = h.default_input_device().map(|d| d.to_string());
-        let devices = match h.input_devices() {
-            Ok(d) => d,
-            Err(e) => {
-                println!("  (no devices: {e})");
-                continue;
+        // Show the real reason: "no 48 kHz" and "device is busy or disconnected" look
+        // identical from the outside and need completely different fixes.
+        match pick_config(&device) {
+            Ok(c) => {
+                usable += 1;
+                println!("  {name}{star} — 48kHz {}ch {:?}", c.channels(), c.sample_format());
             },
-        };
-        let mut found = false;
-        for device in devices {
-            found = true;
-            any = true;
-            let name = device.to_string();
-            let star = if Some(&name) == default.as_ref() {
-                " (default)"
-            } else {
-                ""
-            };
-            // Show the real reason: "no 48 kHz" and "device is busy or disconnected"
-            // look identical from the outside and need completely different fixes.
-            let ok = match pick_config(&device) {
-                Ok(c) => format!("48kHz {}ch {:?}", c.channels(), c.sample_format()),
-                Err(e) => format!("unusable: {}", e.root_cause()),
-            };
-            println!("  {name}{star} — {ok}");
-        }
-        if !found {
-            println!("  (none)");
+            Err(e) => {
+                unusable += 1;
+                println!("  {name}{star} — unusable: {}", e.root_cause());
+            },
         }
     }
-    println!();
-    if !any {
-        bail!("no input devices on any backend");
+    if usable + unusable == 0 {
+        println!("  (none)");
+    }
+
+    let others: Vec<_> = cpal::available_hosts()
+        .into_iter()
+        .filter(|id| *id != chosen)
+        .map(|id| id.name())
+        .collect();
+    if !others.is_empty() {
+        println!("\nother backends: {} (--backend <name>)", others.join(", "));
+    }
+
+    if usable == 0 {
+        bail!("no usable input device on {}", chosen.name());
     }
     Ok(())
 }

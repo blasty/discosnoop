@@ -1,0 +1,147 @@
+name: release
+
+# On a version tag: build binaries for each target and attach them to a GitHub Release.
+#
+# The two binaries ship to different targets on purpose. The server is a static musl
+# build (runs anywhere, including Alpine/distroless); screamer is glibc, because
+# libasound dlopens its plugin modules (pipewire, pulse) and a static binary cannot —
+# a static screamer would see raw `hw:` devices and miss the default device every
+# desktop actually routes through. See the Platforms section of README.md.
+#
+# The crate version is a placeholder in Cargo.toml (0.0.0-dev) and stamped here from the
+# tag, so a release never needs a manual version-bump commit — just tag and push.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  # Create the release ONCE before the matrix fans out, so concurrent jobs can't race to
+  # create it and exhaust retries on "already_exists" — the build jobs only upload.
+  #
+  # Fail HARD if a release for this tag exists. A fresh tag push should never find one;
+  # if it does, someone is re-releasing an existing version, which must be a deliberate
+  # human action (delete the release, then re-tag), never a silent overwrite.
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $GITHUB_REF_NAME already exists — refusing to overwrite. Delete it and re-tag to re-release."
+            exit 1
+          fi
+          # The tag annotation IS the release: subject → title, body → notes. Re-fetch
+          # the tag first — actions/checkout peels annotated tags to their commit, which
+          # would leave the annotation unreachable.
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          title="$(git tag -l --format='%(contents:subject)' "$GITHUB_REF_NAME")"
+          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > /tmp/release-notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$title" --notes-file /tmp/release-notes.md
+
+  build:
+    name: ${{ matrix.target }} (${{ matrix.bins }})
+    needs: create-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The server: fully static, no libc needed. cross's containers carry the musl
+          # toolchain and the cmake that libopus and ring want. Image tags are pinned in
+          # Cross.toml — the defaults are too old to run modern build scripts.
+          - { target: x86_64-unknown-linux-musl,  os: ubuntu-latest, cross: true,  bins: discosnoop }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true,  bins: discosnoop }
+          # screamer on Linux: native x86_64, so no cross and no container-glibc games.
+          # Needs ALSA headers at build time and libasound.so.2 at run time.
+          - { target: x86_64-unknown-linux-gnu,   os: ubuntu-latest, cross: false, bins: screamer, apt: libasound2-dev }
+          # macOS builds both on an arm64 runner; x86_64 cross-compiles natively.
+          - { target: x86_64-apple-darwin,        os: macos-14,      cross: false, bins: discosnoop screamer }
+          - { target: aarch64-apple-darwin,       os: macos-14,      cross: false, bins: discosnoop screamer }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - if: matrix.apt
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ${{ matrix.apt }}
+
+      - if: matrix.cross
+        uses: taiki-e/install-action@cross
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-edit
+
+      # Stamp the tag version (vX.Y.Z -> X.Y.Z) over the placeholder. cargo set-version
+      # updates the manifests and Cargo.lock together, so --locked still holds, and no
+      # manual version-bump commit is ever needed.
+      - name: Stamp version
+        run: cargo set-version --workspace "${GITHUB_REF_NAME#v}"
+
+      # No npm here on purpose: the committed server/player/dist/player.js is what
+      # build.rs bakes in when there's no local toolchain, and the cross containers have
+      # no node. CI keeps that file fresh; release only consumes it.
+      - name: Build
+        run: |
+          # `dist` = release + fat LTO (see Cargo.toml): smaller shipped binaries, while
+          # dev builds keep the faster thin-LTO release profile.
+          for bin in ${{ matrix.bins }}; do
+            if [ "${{ matrix.cross }}" = "true" ]; then
+              cross build --profile dist --locked --target ${{ matrix.target }} -p "$bin"
+            else
+              cargo build --profile dist --locked --target ${{ matrix.target }} -p "$bin"
+            fi
+          done
+
+      - name: Package
+        run: |
+          tar -czf discosnoop-${{ matrix.target }}.tar.gz \
+            -C target/${{ matrix.target }}/dist ${{ matrix.bins }}
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: discosnoop-${{ matrix.target }}.tar.gz
+
+  build-windows:
+    name: x86_64-pc-windows-msvc
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-edit
+
+      - name: Stamp version
+        run: cargo set-version --workspace "$($env:GITHUB_REF_NAME.Substring(1))"
+
+      # libopus is compiled from source (opus2/bundled), so this needs cmake and MSVC —
+      # both present on windows-latest.
+      - name: Build
+        run: cargo build --profile dist --locked --target x86_64-pc-windows-msvc -p discosnoop -p screamer
+
+      - name: Package
+        run: |
+          New-Item -ItemType Directory package
+          foreach ($name in @("discosnoop", "screamer")) {
+            Copy-Item "target/x86_64-pc-windows-msvc/dist/$name.exe" package/
+          }
+          Compress-Archive -Path package/*.exe -DestinationPath discosnoop-x86_64-pc-windows-msvc.zip
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: discosnoop-x86_64-pc-windows-msvc.zip

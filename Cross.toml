@@ -1,0 +1,16 @@
+# cross 0.2.5's default images are Ubuntu 16.04 (glibc 2.23), which is too old to run
+# build scripts compiled by a current Rust toolchain — they fail with `GLIBC_2.28 not
+# found` before any of our code compiles. The `main`-tagged images are current.
+#
+# Pinned here rather than worked around in CI, because CI installs the same cross and
+# hits the same wall.
+#
+# Only the musl (server) targets go through cross. screamer builds natively per-OS: it
+# is deliberately not musl, because libasound dlopens its plugin modules (pipewire,
+# pulse) and a static binary cannot. See the Platforms section of README.md.
+
+[target.x86_64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-musl:main"
+
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl:main"

@@ -1,0 +1,41 @@
+[Unit]
+Description=discosnoop — Discord voice to sl0p.foo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# DISCORD_TOKENS=primary,worker1,… — keep tokens out of the unit file
+# (chmod 600, root-owned). One token is fine; each extra one allows one more
+# simultaneous broadcast per server, and must be invited to each server itself.
+EnvironmentFile=/etc/discosnoop.env
+
+# systemd creates and owns /var/lib/discosnoop and exports STATE_DIRECTORY, which
+# the binary prefers over $XDG_STATE_HOME. Bindings survive redeploys without
+# needing a HOME, which a hardened unit does not have.
+StateDirectory=discosnoop
+
+ExecStart=/usr/local/bin/discosnoop --bind 127.0.0.1:8081 --base-url https://sl0p.foo
+Restart=on-failure
+RestartSec=5s
+
+# Unset GUILD_ID here: it is the dev-only escape hatch that registers slash
+# commands to one guild. In production the commands must be global.
+UnsetEnvironment=GUILD_ID
+
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

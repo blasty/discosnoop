@@ -1,0 +1,15 @@
+{
+  "name": "discosnoop-player",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser player for discosnoop — compiled to player.js and baked into the binary.",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

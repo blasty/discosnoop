@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{slug}} — screaming</title>
+<style>
+/* Tokens lifted from shellglass's template so a scream page reads as the same site. */
+:root {
+  --bg:#0a0e14; --border:#232c3a;
+  --text:#e8edf4; --text-mute:#6b7888;
+  --accent:#34d399; --accent-2:#22d3ee; --radius:14px;
+  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Inter,Helvetica,Arial,sans-serif;
+  --mono:ui-monospace,Menlo,Consolas,monospace;
+}
+body { background:var(--bg); color:var(--text); font-family:var(--sans); line-height:1.6;
+  margin:0; min-height:100vh; display:flex; flex-direction:column; }
+.nav { display:flex; align-items:center; gap:10px; padding:14px clamp(16px,5vw,40px);
+  border-bottom:1px solid var(--border); font-weight:700; }
+.dot { width:9px; height:9px; border-radius:50%; background:var(--accent); animation:pulse 2s infinite; }
+@keyframes pulse {
+  0% { box-shadow:0 0 0 0 color-mix(in oklab,var(--accent) 55%,transparent); }
+  70% { box-shadow:0 0 0 7px transparent; }
+  100% { box-shadow:0 0 0 0 transparent; }
+}
+body[data-dead] .dot { background:#ef4444; animation:none; }
+.slug { font-family:var(--mono); color:var(--text-mute); font-weight:400; font-size:13px; }
+main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center;
+  gap:22px; padding:clamp(16px,4vw,40px); }
+#terminal { width:100%; max-width:1100px; }
+button { font:700 15px/1 var(--sans); letter-spacing:.02em; color:#04120c; cursor:pointer;
+  padding:18px 44px; border:0; border-radius:var(--radius);
+  background:linear-gradient(100deg,var(--accent),var(--accent-2)); }
+button:disabled { opacity:.45; cursor:default; }
+#status { font-family:var(--mono); font-size:13px; color:var(--text-mute); min-height:1.6em; }
+/* Level meter — the only proof the stream is live when nobody happens to be talking. */
+#meter { width:min(420px,80vw); height:6px; border-radius:3px; background:var(--border); overflow:hidden; }
+#level { height:100%; width:0; background:linear-gradient(90deg,var(--accent),var(--accent-2));
+  transition:width .06s linear; }
+</style>
+</head>
+<body>
+<div class="nav"><span class="dot"></span>sl0p.foo <span class="slug">/scream/{{slug}}</span></div>
+<main>
+  <!-- shellglass's stable embed API; same-origin behind sl0p.foo, so no CORS. -->
+  <div id="terminal"><script src="/embed.js" data-src="/s/{{slug}}"></script></div>
+  <button id="unmute">UNMUTE</button>
+  <div id="meter"><div id="level"></div></div>
+  <div id="status">click to listen</div>
+</main>
+<script type="module" src="/scream/{{slug}}/player.js"></script>
+</body>
+</html>

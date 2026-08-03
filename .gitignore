@@ -1,0 +1,6 @@
+/target
+.env
+node_modules/
+
+# player/dist/player.js is deliberately COMMITTED: build.rs bakes it in when the
+# host has no TypeScript toolchain, so a release build needs no Node at all.

@@ -1,0 +1,18 @@
+[package]
+name = "discosnoop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+axum = { version = "0.8.9", features = ["ws"] }
+bytes = "1.12.1"
+opus2 = "0.4"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+serenity = { version = "0.12.5", default-features = false, features = ["client", "gateway", "rustls_backend", "model", "voice", "cache"] }
+songbird = { version = "0.6.0", default-features = false, features = ["receive", "driver", "gateway", "serenity", "rustls", "tungstenite"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "signal", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread"] }

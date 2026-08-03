@@ -1,0 +1,251 @@
+//! The listener side: a room map, a page, and a WebSocket that pushes raw Opus.
+//!
+//! Wire format is deliberately naked — one binary message per 20 ms Opus frame, no
+//! container, no header, no timestamps. The cadence *is* the timing contract, so the
+//! browser needs nothing but `AudioDecoder`.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
+};
+
+use axum::{
+    extract::{
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
+        Path, State,
+    },
+    http::{header, StatusCode},
+    response::{Html, IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use bytes::Bytes;
+use tokio::sync::broadcast;
+
+/// Close code for "someone else claimed this slug". The player must not reconnect on
+/// this one, or it would fight the new owner for the URL forever.
+pub const CLOSE_REPLACED: u16 = 4000;
+
+/// How many frames a slow listener may fall behind before we drop the oldest. 100
+/// frames = 2 s; past that a listener is better off with a gap than with stale audio.
+const BACKLOG: usize = 100;
+
+const PAGE: &str = include_str!("page.html");
+const PLAYER_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/player.js"));
+
+#[derive(Clone)]
+pub struct Room {
+    pub tx: broadcast::Sender<Bytes>,
+    /// Set when a newer `/scream` took this slug, so listeners can be told the
+    /// difference between "broadcast ended" and "broadcast moved".
+    replaced: Arc<AtomicBool>,
+}
+
+/// The rooms fed by one voice call.
+///
+/// Several people can scream from the same voice channel, each wanting their own URL
+/// next to their own terminal. That's one call and one Opus encode fanned out to one
+/// room per slug — each slug keeps its own channel, so one streamer leaving closes
+/// only their listeners.
+///
+/// The number of rooms is also the call's reference count: when it hits zero, nobody
+/// is broadcasting from that voice channel any more and the bot should disconnect.
+#[derive(Clone, Default)]
+pub struct Fanout(Arc<RwLock<Vec<Room>>>);
+
+impl Fanout {
+    pub fn add(&self, room: Room) {
+        self.0.write().unwrap().push(room);
+    }
+
+    pub fn remove(&self, room: &Room) {
+        self.0
+            .write()
+            .unwrap()
+            .retain(|r| !r.tx.same_channel(&room.tx));
+    }
+
+    /// True when no slug is served by this call any more — disconnect it.
+    pub fn is_empty(&self) -> bool {
+        self.0.read().unwrap().is_empty()
+    }
+
+    pub fn send(&self, frame: Bytes) {
+        for room in self.0.read().unwrap().iter() {
+            // No listeners is not an error — send fails when every receiver is gone.
+            drop(room.tx.send(frame.clone()));
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Rooms(Arc<RwLock<HashMap<String, Room>>>);
+
+impl Rooms {
+    /// Take ownership of `slug`, evicting any current owner.
+    ///
+    /// The swap happens under one write lock so two simultaneous `/scream`s can't both
+    /// believe they won, and the new room is installed *before* the caller tears the old
+    /// one down — a listener reconnecting in the gap must find the new broadcast, not a
+    /// 404. The returned room is the evicted one, for the caller to disconnect.
+    pub fn claim(&self, slug: &str) -> (Room, Option<Room>) {
+        let room = Room {
+            tx: broadcast::channel(BACKLOG).0,
+            replaced: Arc::new(AtomicBool::new(false)),
+        };
+        let mut map = self.0.write().unwrap();
+        let old = map.insert(slug.to_owned(), room.clone());
+        if let Some(old) = &old {
+            old.replaced.store(true, Ordering::Relaxed);
+        }
+        (room, old)
+    }
+
+    /// Drop `slug`, but only if it still holds `room` — a `/silence` racing a takeover
+    /// must not evict the new owner.
+    pub fn release(&self, slug: &str, room: &Room) {
+        let mut map = self.0.write().unwrap();
+        if map.get(slug).is_some_and(|cur| cur.tx.same_channel(&room.tx)) {
+            map.remove(slug);
+        }
+    }
+
+    fn get(&self, slug: &str) -> Option<Room> {
+        self.0.read().unwrap().get(slug).cloned()
+    }
+}
+
+pub fn router(rooms: Rooms) -> Router {
+    Router::new()
+        .route("/scream/{slug}", get(page))
+        .route("/scream/{slug}/player.js", get(player_js))
+        .route("/ws/{slug}", get(listen))
+        .with_state(rooms)
+}
+
+async fn page(Path(slug): Path<String>, State(rooms): State<Rooms>) -> Response {
+    if rooms.get(&slug).is_none() {
+        return (StatusCode::NOT_FOUND, "nobody is screaming here").into_response();
+    }
+    // Every room id comes from a binding, so the terminal embed is unconditional. If
+    // that session isn't currently streaming, the embed shows nothing — not our problem.
+    Html(PAGE.replace("{{slug}}", &slug)).into_response()
+}
+
+async fn player_js() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        PLAYER_JS,
+    )
+        .into_response()
+}
+
+async fn listen(
+    Path(slug): Path<String>,
+    State(rooms): State<Rooms>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(room) = rooms.get(&slug) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Subscribe here and hand the pump only a Receiver: a broadcast channel closes
+    // when its last Sender drops, so a pump holding a Room (and therefore a Sender)
+    // would keep alive the very channel it is waiting to see close.
+    let rx = room.tx.subscribe();
+    let replaced = room.replaced.clone();
+    ws.on_upgrade(move |socket| pump(socket, rx, replaced))
+}
+
+async fn pump(
+    mut socket: WebSocket,
+    mut rx: broadcast::Receiver<Bytes>,
+    replaced: Arc<AtomicBool>,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(frame) => {
+                if socket.send(Message::Binary(frame)).await.is_err() {
+                    return; // listener went away
+                }
+            },
+            // Slow listener. Dropping frames is correct for live audio — never buffer
+            // to catch up, that just adds permanent latency.
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => {
+                let (code, reason) = if replaced.load(Ordering::Relaxed) {
+                    (CLOSE_REPLACED, "replaced")
+                } else {
+                    (1000u16, "ended")
+                };
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code,
+                        reason: reason.into(),
+                    })))
+                    .await;
+                return;
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_evicts_and_marks_the_old_room() {
+        let rooms = Rooms::default();
+        let (first, evicted) = rooms.claim("doskop");
+        assert!(evicted.is_none());
+
+        let (second, evicted) = rooms.claim("doskop");
+        let evicted = evicted.expect("second claim must evict the first");
+        assert!(evicted.replaced.load(Ordering::Relaxed));
+        assert!(!second.replaced.load(Ordering::Relaxed));
+        // The new room is already installed — a listener reconnecting mid-takeover
+        // lands on the new broadcast rather than a 404.
+        assert!(rooms.get("doskop").unwrap().tx.same_channel(&second.tx));
+        assert!(!first.tx.same_channel(&second.tx));
+    }
+
+    #[tokio::test]
+    async fn a_listener_does_not_keep_its_own_room_alive() {
+        // The bug this pins: `pump` used to hold a Room (and so a Sender), so the
+        // channel could never close while anyone was listening. A takeover then left
+        // the socket open forever with no audio, and only a reload fixed it.
+        let rooms = Rooms::default();
+        let (room, _) = rooms.claim("doskop");
+
+        // Exactly what `listen` hands the pump: a Receiver, no Sender.
+        let mut rx = room.tx.subscribe();
+        let replaced = room.replaced.clone();
+
+        rooms.claim("doskop"); // takeover
+        rooms.release("doskop", &room); // no-op: the slug moved on
+        drop(room); // the broadcaster goes away
+
+        assert!(matches!(
+            rx.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ));
+        assert!(replaced.load(Ordering::Relaxed), "should close with 4000");
+    }
+
+    #[test]
+    fn release_only_drops_your_own_room() {
+        let rooms = Rooms::default();
+        let (first, _) = rooms.claim("doskop");
+        let (second, _) = rooms.claim("doskop");
+
+        // A `/silence` from the evicted streamer must not kill the new broadcast.
+        rooms.release("doskop", &first);
+        assert!(rooms.get("doskop").is_some());
+
+        rooms.release("doskop", &second);
+        assert!(rooms.get("doskop").is_none());
+    }
+}

@@ -42,8 +42,11 @@ jobs:
           git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           title="$(git tag -l --format='%(contents:subject)' "$GITHUB_REF_NAME")"
           git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > /tmp/release-notes.md
+          # A semver prerelease tag does not mark the GitHub release as one by itself, so
+          # anything with a hyphen (-rc.1, -beta) gets the flag explicitly.
+          case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; *) prerelease= ;; esac
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$title" --notes-file /tmp/release-notes.md
+            $prerelease --title "$title" --notes-file /tmp/release-notes.md
 
   build:
     name: ${{ matrix.target }} (${{ matrix.bins }})

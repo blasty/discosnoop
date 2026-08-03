@@ -10,6 +10,12 @@
 //! tokio. cpal already runs audio on its own thread, so a channel and a blocking socket
 //! are enough.
 
+// See the note in server/src/lib.rs: musl's allocator is a poor fit for a threaded
+// audio workload, and only the static musl artifacts pull mimalloc in.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod capture;
 
 use std::sync::mpsc;

@@ -188,12 +188,41 @@ The bot rebroadcasts people's voices to the public internet. It announces itself
 channel on every join, with the public URL and how to stop it. **Nothing is written to
 disk** — pure passthrough, never a recording service.
 
+## Platforms
+
+| | Target | Notes |
+|---|---|---|
+| server | `x86_64-unknown-linux-musl` | fully static, no libc needed — runs on Alpine/distroless |
+| screamer | `x86_64-unknown-linux-gnu` | needs `libasound.so.2` |
+| screamer | macOS / Windows | builds natively; needs cmake + a C compiler |
+
+libopus is **compiled in** (`opus2/bundled`), so nothing needs it installed.
+
+**Why the server is musl and screamer isn't.** The server touches no audio hardware —
+songbird only ever sees the network — so it links statically with nothing left to find
+at runtime. screamer uses ALSA, and `libasound` **dlopens** its plugin modules
+(`libasound_module_pcm_pipewire.so`, `_pulse.so`). A static binary can't dlopen them, so
+a static screamer would see raw `hw:` devices only and miss the default device every
+desktop actually routes through. Dynamic glibc is the working configuration, not a
+compromise.
+
+On musl the server swaps in mimalloc: musl's allocator serializes multithreaded
+allocation on one lock, which a 50 Hz encode loop with per-listener buffers feels. glibc,
+macOS and dev builds keep the system allocator untouched.
+
 ## Build
 
 ```sh
 cd server/player && npm ci && npm run build && cd ../..   # optional; a prebuilt dist is committed
 cargo build --workspace --release
+
+# release artifacts
+cross build --profile dist -p discosnoop --target x86_64-unknown-linux-musl   # static server
+cargo build --profile dist -p screamer                                        # glibc client
 ```
+
+`cross` is needed for musl only because libopus and ring want a musl C toolchain; its
+container carries one.
 
 `build.rs` compiles `server/player/player.ts` when a local toolchain is present, and otherwise
 bakes the committed `player/dist/player.js`, so a release build needs no Node.

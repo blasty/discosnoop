@@ -29,3 +29,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "discosnoop"
 path = "src/main.rs"
+
+# musl-only: musl's default allocator serializes multithreaded allocation on one lock,
+# which hurts a workload that is all threads and buffers. Only the static musl artifacts
+# pull this in; glibc, macOS and every dev build keep the system allocator untouched.
+# https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance/
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = "0.1"

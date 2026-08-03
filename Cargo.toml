@@ -11,5 +11,20 @@ edition = "2024"
 [workspace.dependencies]
 anyhow = "1.0.104"
 clap = { version = "4", features = ["derive", "env"] }
-opus2 = "0.4"
+# `bundled` compiles libopus from the vendored source and links it statically. Without
+# it the build prefers a system libopus via pkg-config and links it dynamically, so the
+# binary needs libopus.so.0 wherever it runs — which defeats shipping a single file.
+# Costs cmake and a C compiler at build time; buys a binary you can just copy.
+opus2 = { version = "0.4", features = ["bundled"] }
 discosnoop-proto = { path = "proto" }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
+# Release-artifact profile (CI binaries): fat LTO squeezes cross-crate dead code the
+# thin variant leaves behind, at ~4x the link time. Build with `--profile dist`.
+[profile.dist]
+inherits = "release"
+lto = "fat"

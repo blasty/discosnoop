@@ -1,7 +1,10 @@
 # discosnoop
 
-Terminal screaming for [sl0p.foo](https://sl0p.foo). A Discord bot joins a voice
-channel and rebroadcasts it live on the web, next to your terminal stream.
+Live audio on the web, from a Discord voice channel or from your microphone.
+
+A bot joins a voice channel, mixes everyone in it, and serves the result at
+`/scream/<slug>` — or skip Discord entirely and push your own mic with `screamer`.
+Self-contained: it serves its own player page and needs nothing else running.
 
 Discord voice is Opus 48 kHz stereo in 20 ms frames, and browsers decode exactly that
 via WebCodecs — so nothing here transcodes. No ffmpeg, no gstreamer, no HLS, no SFU.
@@ -50,11 +53,11 @@ discosnoop/
 | `/scream-allow <id> <slug>` | admins | Allow a screamer key to broadcast at a slug |
 | `/scream-disallow <id>` | admins | Revoke a screamer key |
 
-**Bindings are the authorization list.** An unbound user cannot scream at all. The slug
-is a shellglass session slug, so `/scream/doskop` carries the audio and embeds the
-terminal from `/s/doskop/` on the same page. Admin-only commands are gated by
-Discord's `default_member_permissions` — the platform hides and rejects them
-server-side, so there is no role check here to get wrong.
+**Registration is the authorization list.** An unregistered user cannot scream at all,
+and the slug they're registered under is the whole of their public identity —
+`/scream/doskop` is where their audio lives. Admin-only commands are gated by Discord's
+`default_member_permissions`: the platform hides and rejects them server-side, so
+there is no role check here to get wrong.
 
 `/scream` on a slug that is already live **takes it over**: the older broadcast is
 disconnected, told in its channel that it is no longer live, and its listeners follow
@@ -123,7 +126,7 @@ derivation, so ids minted before you set one keep working.
 
 ## Management API
 
-For sl0p.foo's enrollment script: register users with no admin in Discord.
+For an enrollment script: register users with no admin typing Discord commands.
 
 ```sh
 discosnoop gen-key --api                     # then pass the id to --api-allow
@@ -154,8 +157,8 @@ Discord allows **one voice connection per bot user per guild**. So one account c
 carry one broadcast per server — different servers are independent and always worked.
 
 Several people screaming from the **same voice channel** share one account: one call,
-one Opus encode, fanned out to one room per slug. Everyone gets their own URL beside
-their own terminal, and the pool is consumed per *voice channel* rather than per person.
+one Opus encode, fanned out to one room per slug. Everyone gets their own URL, and the
+pool is consumed per *voice channel* rather than per person.
 One streamer leaving closes only their own listeners; the bot disconnects when the last
 one goes.
 
@@ -216,10 +219,14 @@ cd server/player && npm test      # jitter buffer
 
 ## Deploy
 
-See `deploy/`. `discosnoop.service` (a hardened `DynamicUser` unit with
-`StateDirectory=discosnoop`) and `nginx.conf`, which routes only `/scream/` and `/ws/`
-here and leaves everything else to the shellglass hub — same origin is what lets the
-terminal embed work with no CORS.
+See `deploy/`. `discosnoop.service` is a hardened `DynamicUser` unit with
+`StateDirectory=discosnoop`; `nginx.conf` proxies `/scream/`, `/ws/`, `/push` and
+`/api/`, leaving the rest of the host alone.
+
+The built-in page is audio and nothing else. A site that wants to show something beside
+it — a terminal stream, chat, whatever — composes that in its own template; discosnoop
+doesn't assume a neighbour exists. ([sl0p.foo](https://sl0p.foo) does exactly this, but
+that's the site's business, not this service's.)
 
 ## License
 

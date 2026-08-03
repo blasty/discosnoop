@@ -1,5 +1,5 @@
 [Unit]
-Description=discosnoop — Discord voice to sl0p.foo
+Description=discosnoop — live audio from Discord voice and local mics
 After=network-online.target
 Wants=network-online.target
 

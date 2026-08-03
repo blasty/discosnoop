@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{slug}} — screaming</title>
 <style>
-/* Tokens lifted from shellglass's template so a scream page reads as the same site. */
+/* Dark terminal-ish palette. A host site that embeds this can restyle freely. */
 :root {
   --bg:#0a0e14; --border:#232c3a;
   --text:#e8edf4; --text-mute:#6b7888;
@@ -27,7 +27,6 @@ body[data-dead] .dot { background:#ef4444; animation:none; }
 .slug { font-family:var(--mono); color:var(--text-mute); font-weight:400; font-size:13px; }
 main { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center;
   gap:22px; padding:clamp(16px,4vw,40px); }
-#terminal { width:100%; max-width:1100px; }
 button { font:700 15px/1 var(--sans); letter-spacing:.02em; color:#04120c; cursor:pointer;
   padding:18px 44px; border:0; border-radius:var(--radius);
   background:linear-gradient(100deg,var(--accent),var(--accent-2)); }
@@ -40,10 +39,11 @@ button:disabled { opacity:.45; cursor:default; }
 </style>
 </head>
 <body>
-<div class="nav"><span class="dot"></span>sl0p.foo <span class="slug">/scream/{{slug}}</span></div>
+<!-- The built-in page is audio and nothing else. discosnoop stands on its own; a site
+     that wants a terminal (or anything else) beside it composes that in its own
+     template rather than having this page assume a neighbour exists. -->
+<div class="nav"><span class="dot"></span>screaming <span class="slug">/scream/{{slug}}</span></div>
 <main>
-  <!-- shellglass's stable embed API; same-origin behind sl0p.foo, so no CORS. -->
-  <div id="terminal"><script src="/embed.js" data-src="/s/{{slug}}"></script></div>
   <button id="unmute">UNMUTE</button>
   <div id="meter"><div id="level"></div></div>
   <div id="status">click to listen</div>

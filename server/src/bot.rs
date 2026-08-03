@@ -198,7 +198,7 @@ fn commands() -> Vec<CreateCommand> {
         // Admin gating is Discord's job, not ours: it hides and rejects these
         // server-side, so there is no role check to get wrong.
         CreateCommand::new("scream-bind")
-            .description("Allow a user to scream under a shellglass slug")
+            .description("Allow a user to scream, under a slug")
             .default_member_permissions(Permissions::ADMINISTRATOR)
             .add_option(
                 CreateCommandOption::new(CommandOptionType::User, "user", "Who may scream")
@@ -208,7 +208,7 @@ fn commands() -> Vec<CreateCommand> {
                 CreateCommandOption::new(
                     CommandOptionType::String,
                     "slug",
-                    "Their shellglass slug, e.g. doskop",
+                    "Slug to broadcast at, e.g. doskop",
                 )
                 .required(true),
             ),
@@ -306,7 +306,7 @@ impl Bot {
                 ctx,
                 cmd,
                 "You're not allowed to scream yet. Ask an admin to run \
-                 `/scream-bind` with your shellglass slug.",
+                 `/scream-bind` for you.",
                 true,
             )
             .await;

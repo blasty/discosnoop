@@ -156,8 +156,6 @@ async fn page(Path(slug): Path<String>, State(state): State<AppState>) -> Respon
     if rooms.get(&slug).is_none() {
         return (StatusCode::NOT_FOUND, "nobody is screaming here").into_response();
     }
-    // Every room id comes from a binding, so the terminal embed is unconditional. If
-    // that session isn't currently streaming, the embed shows nothing — not our problem.
     Html(PAGE.replace("{{slug}}", &slug)).into_response()
 }
 

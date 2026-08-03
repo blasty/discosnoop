@@ -120,6 +120,25 @@ fn main() -> Result<()> {
 fn stream(cli: &Cli) -> Result<()> {
     let url = websocket_url(&cli.server)?;
 
+    // Open the microphone FIRST. Connecting claims the slug, which kicks whatever was
+    // broadcasting there off the air — so every step that can fail must happen before
+    // it. Discord holding the device is the common case: without this ordering, screamer
+    // steals the slug, fails to open the mic, exits, and leaves nobody streaming.
+    let (tx, rx) = mpsc::channel::<Vec<i16>>();
+    let _device = capture::start(cli.device.as_deref(), tx).context(
+        "could not open the microphone. Another app may be holding it exclusively \
+         (Discord, a browser call) — close it, or pick another device with --list-devices",
+    )?;
+
+    let mut encoder = opus2::Encoder::new(
+        SAMPLE_RATE,
+        opus2::Channels::Stereo,
+        // Audio, not Voip: Voip applies speech-shaped noise suppression that mangles the
+        // music and game audio people scream over.
+        opus2::Application::Audio,
+    )
+    .context("creating opus encoder")?;
+
     // The key never appears in the URL — it would end up in server logs and proxy
     // access logs. A header is the only place it belongs.
     let request = tungstenite::http::Request::builder()
@@ -154,17 +173,14 @@ fn stream(cli: &Cli) -> Result<()> {
         println!("live at {}{}", cli.server.trim_end_matches('/'), path);
     }
 
-    let (tx, rx) = mpsc::channel::<Vec<i16>>();
-    let _device = capture::start(cli.device.as_deref(), tx)?;
-
-    let mut encoder = opus2::Encoder::new(
-        SAMPLE_RATE,
-        opus2::Channels::Stereo,
-        // Audio, not Voip: Voip applies speech-shaped noise suppression that mangles the
-        // music and game audio people scream over.
-        opus2::Application::Audio,
-    )
-    .context("creating opus encoder")?;
+    // The mic has been running through the handshake, so a second of stale audio may be
+    // queued. Sending it would be a burst well over the real 50 fps cadence — which the
+    // server's flood cap closes the connection for — and it is stale anyway. Live audio
+    // never catches up; it skips.
+    let dropped = rx.try_iter().count();
+    if dropped > 0 {
+        println!("dropped {dropped} frame(s) buffered while connecting");
+    }
 
     println!("streaming — ctrl-c to stop");
     for pcm in rx {

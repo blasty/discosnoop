@@ -3,6 +3,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
+use discosnoop_proto as proto;
 use serenity::{
     all::{
         CommandDataOptionValue, CommandInteraction, CommandOptionType, CreateCommand,
@@ -22,7 +23,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     audio,
-    bindings::Bindings,
+    registry::Registry,
     web::{Fanout, Room, Rooms},
 };
 
@@ -46,6 +47,76 @@ struct Live {
     /// connection per bot *user* per guild, so concurrent broadcasts in one server
     /// need one account each.
     mgr: usize,
+}
+
+/// Leave the voice channel and drop the room. `replaced` means a newer producer took the
+/// slug, so the people still talking into this one need telling.
+///
+/// A free function, not a method: preemption from the push route runs in a task with no
+/// serenity `Context`, and both paths must tear down identically.
+async fn tear_down(
+    http: &serenity::http::Http,
+    managers: &[Arc<songbird::Songbird>],
+    rooms: &Rooms,
+    slug: &str,
+    live: Live,
+    replaced: bool,
+) {
+    // Take this slug off the call. The fanout is the call's reference count: if it's now
+    // empty nobody is broadcasting from that voice channel, so the bot leaves. If a
+    // channel-mate is still screaming, the call stays up for them.
+    //
+    // On a takeover the replacement was already added to its fanout first, so the count
+    // never dips to zero and the call `join` just moved is never killed — which is
+    // exactly the bug that made takeovers silent.
+    live.fanout.remove(&live.room);
+    if live.fanout.is_empty() {
+        let _ = managers[live.mgr].remove(live.guild).await;
+    }
+    if replaced {
+        let _ = live
+            .channel
+            .say(
+                http,
+                format!(
+                    "🔇 This broadcast was taken over by a newer stream on `{slug}` — \
+                     **you are no longer live here.**"
+                ),
+            )
+            .await;
+    }
+    // On a takeover this is a deliberate no-op: the slug already points at the new room,
+    // and `release` refuses to evict a room that isn't the one it was given. Closing the
+    // old listeners happens when the last sender drops, and `replaced` decides 4000 vs a
+    // normal close.
+    rooms.release(slug, &live.room);
+}
+
+/// Watches for slugs stolen by a local screamer and tears down the Discord broadcast
+/// that lost them.
+pub struct PreemptHandle {
+    managers: Vec<Arc<songbird::Songbird>>,
+    rooms: Rooms,
+    live: Arc<Mutex<HashMap<String, Live>>>,
+}
+
+impl PreemptHandle {
+    pub async fn run(
+        self,
+        http: Arc<serenity::http::Http>,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        while let Some(slug) = rx.recv().await {
+            // Only act if we really lost it: the pusher may have claimed a slug we were
+            // never broadcasting, and `release` already guards against evicting a room
+            // that isn't ours.
+            let Some(live) = self.live.lock().await.remove(&slug) else {
+                continue;
+            };
+            println!("preempted: {slug} taken by a local screamer");
+            tear_down(&http, &self.managers, &self.rooms, &slug, live, true).await;
+        }
+    }
 }
 
 /// Mixes each 20 ms tick and publishes one Opus frame to every room on this call.
@@ -75,7 +146,7 @@ impl songbird::EventHandler for Mixer {
 }
 
 pub struct Bot {
-    pub bindings: Arc<Bindings>,
+    pub registry: Arc<Registry>,
     pub rooms: Rooms,
     pub base_url: String,
     /// One per bot account. `[0]` is the primary (slash commands, gateway events);
@@ -86,22 +157,22 @@ pub struct Bot {
     ///
     // ponytail: one global lock serializes every /scream and /silence. At this scale
     // that's free; split per-slug only if it ever contends.
-    live: Mutex<HashMap<String, Live>>,
+    live: Arc<Mutex<HashMap<String, Live>>>,
 }
 
 impl Bot {
     pub fn new(
-        bindings: Arc<Bindings>,
+        registry: Arc<Registry>,
         rooms: Rooms,
         base_url: String,
         managers: Vec<Arc<songbird::Songbird>>,
     ) -> Self {
         Self {
-            bindings,
+            registry,
             rooms,
             base_url,
             managers,
-            live: Mutex::new(HashMap::new()),
+            live: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -151,6 +222,32 @@ fn commands() -> Vec<CreateCommand> {
         CreateCommand::new("scream-bindings")
             .description("List who may scream, and where")
             .default_member_permissions(Permissions::ADMINISTRATOR),
+        // Push keys are a separate credential from Discord users, so they get separate
+        // commands rather than one that sniffs whether it got a snowflake or 64 hex.
+        // shellglass's rule (src/cli.rs:98): never let a revoke path guess a namespace.
+        CreateCommand::new("scream-allow")
+            .description("Allow a screamer key to broadcast")
+            .default_member_permissions(Permissions::ADMINISTRATOR)
+            .add_option(
+                CreateCommandOption::new(
+                    CommandOptionType::String,
+                    "id",
+                    "Push id from `screamer print-id` (64 hex)",
+                )
+                .required(true),
+            )
+            .add_option(CreateCommandOption::new(
+                CommandOptionType::String,
+                "slug",
+                "Slug to broadcast at; defaults to the id itself",
+            )),
+        CreateCommand::new("scream-disallow")
+            .description("Revoke a screamer key")
+            .default_member_permissions(Permissions::ADMINISTRATOR)
+            .add_option(
+                CreateCommandOption::new(CommandOptionType::String, "id", "Push id to revoke")
+                    .required(true),
+            ),
     ]
 }
 
@@ -173,12 +270,14 @@ async fn reply(ctx: &Context, cmd: &CommandInteraction, text: impl Into<String>,
 }
 
 fn opt_user(cmd: &CommandInteraction, name: &str) -> Option<UserId> {
-    cmd.data.options.iter().find(|o| o.name == name).and_then(|o| {
-        match o.value {
+    cmd.data
+        .options
+        .iter()
+        .find(|o| o.name == name)
+        .and_then(|o| match o.value {
             CommandDataOptionValue::User(u) => Some(u),
             _ => None,
-        }
-    })
+        })
 }
 
 fn opt_str<'a>(cmd: &'a CommandInteraction, name: &str) -> Option<&'a str> {
@@ -199,7 +298,7 @@ impl Bot {
         };
         // No binding, no broadcast. This refusal is the only place an unbound user can
         // learn bindings exist — /scream-bind is hidden from them.
-        let Some(slug) = self.bindings.get(cmd.user.id) else {
+        let Some(slug) = self.registry.slug_for_uid(cmd.user.id) else {
             return reply(
                 ctx,
                 cmd,
@@ -320,7 +419,7 @@ impl Bot {
     }
 
     async fn silence(&self, ctx: &Context, cmd: &CommandInteraction) {
-        let Some(slug) = self.bindings.get(cmd.user.id) else {
+        let Some(slug) = self.registry.slug_for_uid(cmd.user.id) else {
             return reply(ctx, cmd, "You have no broadcast to stop.", true).await;
         };
         let live = self.live.lock().await.remove(&slug);
@@ -328,43 +427,23 @@ impl Bot {
             Some(l) => {
                 self.tear_down(ctx, &slug, l, false).await;
                 reply(ctx, cmd, "Silenced.", false).await;
-            },
+            }
             None => reply(ctx, cmd, "You're not broadcasting.", true).await,
         }
     }
 
-    /// Leave the voice channel and drop the room. `replaced` means a newer `/scream`
-    /// took the slug, so the people still talking into this one need telling. `keep`
-    /// is the guild that is now live, which must survive this teardown.
     async fn tear_down(&self, ctx: &Context, slug: &str, live: Live, replaced: bool) {
-        // Take this slug off the call. The fanout is the call's reference count: if
-        // it's now empty nobody is broadcasting from that voice channel, so the bot
-        // leaves. If a channel-mate is still screaming, the call stays up for them.
-        //
-        // On a takeover the replacement was already added to its fanout above, so the
-        // count never dips to zero and the call `join` just moved is never killed —
-        // which is exactly the bug that made takeovers silent.
-        live.fanout.remove(&live.room);
-        if live.fanout.is_empty() {
-            let _ = self.managers[live.mgr].remove(live.guild).await;
+        tear_down(&ctx.http, &self.managers, &self.rooms, slug, live, replaced).await;
+    }
+
+    /// Everything a standalone task needs to tear a broadcast down, so preemption from
+    /// the push route doesn't require a serenity `Context`.
+    pub fn preempt_handle(&self) -> PreemptHandle {
+        PreemptHandle {
+            managers: self.managers.clone(),
+            rooms: self.rooms.clone(),
+            live: self.live.clone(),
         }
-        if replaced {
-            let _ = live
-                .channel
-                .say(
-                    &ctx.http,
-                    format!(
-                        "🔇 This broadcast was taken over by a newer `/scream` on `{slug}` — \
-                         **you are no longer live here.**"
-                    ),
-                )
-                .await;
-        }
-        // On a takeover this is a deliberate no-op: the slug already points at the new
-        // room, and `release` refuses to evict a room that isn't the one it was given.
-        // Closing the old listeners happens when the last sender drops (songbird drops
-        // the Mixer with the call above), and `replaced` decides 4000 vs normal close.
-        self.rooms.release(slug, &live.room);
     }
 
     async fn bind(&self, ctx: &Context, cmd: &CommandInteraction) {
@@ -381,16 +460,21 @@ impl Bot {
             return reply(ctx, cmd, "Slug must be alphanumeric or `-`.", true).await;
         }
 
-        match self.bindings.bind(user, slug) {
-            Ok(()) => {
+        // `force`: a human admin sees the result, so moving a user's registration is a
+        // deliberate act. The API refuses the same operation with a 409.
+        match self.registry.upsert(slug, Some(Some(user)), None, true) {
+            Ok(_) => {
                 reply(
                     ctx,
                     cmd,
-                    format!("<@{user}> may now scream at {}/scream/{slug}", self.base_url),
+                    format!(
+                        "<@{user}> may now scream at {}/scream/{slug}",
+                        self.base_url
+                    ),
                     true,
                 )
                 .await
-            },
+            }
             Err(e) => reply(ctx, cmd, format!("{e}"), true).await,
         }
     }
@@ -399,20 +483,74 @@ impl Bot {
         let Some(user) = opt_user(cmd, "user") else {
             return reply(ctx, cmd, "Need a user.", true).await;
         };
-        match self.bindings.unbind(user) {
-            Ok(true) => reply(ctx, cmd, format!("<@{user}> can no longer scream."), true).await,
-            Ok(false) => reply(ctx, cmd, format!("<@{user}> wasn't bound."), true).await,
+        match self.registry.clear_uid(user) {
+            Ok(Some(slug)) => {
+                reply(
+                    ctx,
+                    cmd,
+                    format!("<@{user}> can no longer scream at `{slug}`."),
+                    true,
+                )
+                .await
+            }
+            Ok(None) => reply(ctx, cmd, format!("<@{user}> wasn't registered."), true).await,
+            Err(e) => reply(ctx, cmd, format!("Failed: {e:#}"), true).await,
+        }
+    }
+
+    /// Allow-list a push id. The slug defaults to the id itself, so a key works before
+    /// anyone picks a pretty name; re-running with a slug moves it there.
+    async fn allow(&self, ctx: &Context, cmd: &CommandInteraction) {
+        let Some(id) = opt_str(cmd, "id").map(str::trim) else {
+            return reply(ctx, cmd, "Need an id.", true).await;
+        };
+        if let Err(e) = proto::validate_id(id) {
+            return reply(ctx, cmd, format!("{e}"), true).await;
+        }
+        let slug = opt_str(cmd, "slug").map(str::trim).unwrap_or(id);
+
+        match self
+            .registry
+            .upsert(slug, None, Some(Some(id.to_owned())), true)
+        {
+            Ok(_) => {
+                reply(
+                    ctx,
+                    cmd,
+                    format!("Key allow-listed at {}/scream/{slug}", self.base_url),
+                    true,
+                )
+                .await
+            }
+            Err(e) => reply(ctx, cmd, format!("{e}"), true).await,
+        }
+    }
+
+    async fn disallow(&self, ctx: &Context, cmd: &CommandInteraction) {
+        let Some(id) = opt_str(cmd, "id").map(str::trim) else {
+            return reply(ctx, cmd, "Need an id.", true).await;
+        };
+        match self.registry.clear_session(id) {
+            Ok(Some(slug)) => reply(ctx, cmd, format!("Key revoked from `{slug}`."), true).await,
+            Ok(None) => reply(ctx, cmd, "That key wasn't allow-listed.", true).await,
             Err(e) => reply(ctx, cmd, format!("Failed: {e:#}"), true).await,
         }
     }
 
     async fn list(&self, ctx: &Context, cmd: &CommandInteraction) {
-        let all = self.bindings.list();
+        let all = self.registry.list();
         let text = if all.is_empty() {
-            "Nobody is bound — nobody can scream.".to_string()
+            "Nobody is registered — nobody can scream.".to_string()
         } else {
             all.iter()
-                .map(|(u, s)| format!("`{s}` — <@{u}>"))
+                .map(|(slug, e)| {
+                    let who = match e.discord_uid {
+                        Some(u) => format!("<@{u}>"),
+                        None => "—".into(),
+                    };
+                    let key = if e.session_id.is_some() { " 🔑" } else { "" };
+                    format!("`{}` — {who}{key}", proto::neuter(slug))
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         };
@@ -431,12 +569,12 @@ impl EventHandler for Bot {
             Some(id) => {
                 println!("registering commands to guild {id} (instant)");
                 GuildId::new(id).set_commands(&ctx.http, commands()).await
-            },
+            }
             None => {
                 println!("registering global commands (up to 1h to appear)");
                 serenity::model::application::Command::set_global_commands(&ctx.http, commands())
                     .await
-            },
+            }
         };
         if let Err(e) = res {
             eprintln!("registering commands: {e}");
@@ -451,7 +589,7 @@ impl EventHandler for Bot {
         if new.user_id == ctx.cache.current_user().id {
             return;
         }
-        let Some(slug) = self.bindings.get(new.user_id) else {
+        let Some(slug) = self.registry.slug_for_uid(new.user_id) else {
             return; // unbound: no slug, nothing to match, no authorization
         };
         let from = old.and_then(|o| o.channel_id);
@@ -469,11 +607,9 @@ impl EventHandler for Bot {
                 .await
                 .get(&slug)
                 .is_some_and(|l| l.owner == new.user_id && Some(l.channel) == from);
-            if owns {
-                if let Some(l) = self.live.lock().await.remove(&slug) {
-                    self.tear_down(&ctx, &slug, l, false).await;
-                    println!("stopped {slug}: owner left the channel");
-                }
+            if owns && let Some(l) = self.live.lock().await.remove(&slug) {
+                self.tear_down(&ctx, &slug, l, false).await;
+                println!("stopped {slug}: owner left the channel");
             }
         }
 
@@ -497,7 +633,7 @@ impl EventHandler for Bot {
                 // — otherwise the bot simply never shows up and nobody knows why.
                 eprintln!("auto-start {slug} failed: {e}");
                 let _ = channel.say(&ctx.http, format!("⚠️ Can't start: {e}")).await;
-            },
+            }
         }
     }
 
@@ -511,9 +647,64 @@ impl EventHandler for Bot {
             "scream-bind" => self.bind(&ctx, &cmd).await,
             "scream-unbind" => self.unbind(&ctx, &cmd).await,
             "scream-bindings" => self.list(&ctx, &cmd).await,
+            "scream-allow" => self.allow(&ctx, &cmd).await,
+            "scream-disallow" => self.disallow(&ctx, &cmd).await,
             other => eprintln!("unknown command /{other}"),
         }
     }
+}
+
+const INTENTS: serenity::model::gateway::GatewayIntents =
+    serenity::model::gateway::GatewayIntents::GUILDS
+        .union(serenity::model::gateway::GatewayIntents::GUILD_VOICE_STATES);
+
+/// One songbird instance per bot account.
+///
+/// DecodeMode::Decode is the whole point — the default (Decrypt) hands back packets
+/// with `decoded_voice: None`, which looks exactly like a broken DAVE handshake.
+/// DecodeConfig defaults to stereo @ 48 kHz, which is what we rebroadcast.
+pub fn managers(count: usize) -> Vec<Arc<songbird::Songbird>> {
+    use songbird::{
+        Config, Songbird,
+        driver::{DecodeConfig, DecodeMode},
+    };
+    let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default()));
+    (0..count)
+        .map(|_| Songbird::serenity_from_config(config.clone()))
+        .collect()
+}
+
+/// The primary account: slash commands and gateway events, plus voice like any other.
+pub async fn primary(
+    token: String,
+    bot: Bot,
+    manager: Arc<songbird::Songbird>,
+) -> Result<serenity::Client> {
+    let builder = serenity::Client::builder(token, INTENTS).event_handler(bot);
+    Ok(songbird::serenity::register_with(builder, manager).await?)
+}
+
+/// Logs a worker reaching READY. Without this a worker is completely silent, so a
+/// dead pool slot looks exactly like a healthy one until someone can't broadcast.
+struct WorkerLog(usize);
+
+#[async_trait]
+impl EventHandler for WorkerLog {
+    async fn ready(&self, _ctx: Context, ready: Ready) {
+        println!("worker #{} connected as {}", self.0, ready.user.name);
+    }
+}
+
+/// A worker account: no commands, no logic — it exists only to hold one more voice
+/// connection per guild. It still needs its own gateway link, because that is how
+/// Discord is told to move this bot user into a voice channel.
+pub async fn worker(
+    token: String,
+    manager: Arc<songbird::Songbird>,
+    index: usize,
+) -> Result<serenity::Client> {
+    let builder = serenity::Client::builder(token, INTENTS).event_handler(WorkerLog(index));
+    Ok(songbird::serenity::register_with(builder, manager).await?)
 }
 
 #[cfg(test)]
@@ -577,56 +768,4 @@ mod tests {
         assert_eq!(b.tx.receiver_count(), 0);
         assert!(!fanout.is_empty());
     }
-}
-
-const INTENTS: serenity::model::gateway::GatewayIntents = serenity::model::gateway::GatewayIntents::GUILDS
-    .union(serenity::model::gateway::GatewayIntents::GUILD_VOICE_STATES);
-
-/// One songbird instance per bot account.
-///
-/// DecodeMode::Decode is the whole point — the default (Decrypt) hands back packets
-/// with `decoded_voice: None`, which looks exactly like a broken DAVE handshake.
-/// DecodeConfig defaults to stereo @ 48 kHz, which is what we rebroadcast.
-pub fn managers(count: usize) -> Vec<Arc<songbird::Songbird>> {
-    use songbird::{
-        driver::{DecodeConfig, DecodeMode},
-        Config, Songbird,
-    };
-    let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::default()));
-    (0..count)
-        .map(|_| Songbird::serenity_from_config(config.clone()))
-        .collect()
-}
-
-/// The primary account: slash commands and gateway events, plus voice like any other.
-pub async fn primary(
-    token: String,
-    bot: Bot,
-    manager: Arc<songbird::Songbird>,
-) -> Result<serenity::Client> {
-    let builder = serenity::Client::builder(token, INTENTS).event_handler(bot);
-    Ok(songbird::serenity::register_with(builder, manager).await?)
-}
-
-/// Logs a worker reaching READY. Without this a worker is completely silent, so a
-/// dead pool slot looks exactly like a healthy one until someone can't broadcast.
-struct WorkerLog(usize);
-
-#[async_trait]
-impl EventHandler for WorkerLog {
-    async fn ready(&self, _ctx: Context, ready: Ready) {
-        println!("worker #{} connected as {}", self.0, ready.user.name);
-    }
-}
-
-/// A worker account: no commands, no logic — it exists only to hold one more voice
-/// connection per guild. It still needs its own gateway link, because that is how
-/// Discord is told to move this bot user into a voice channel.
-pub async fn worker(
-    token: String,
-    manager: Arc<songbird::Songbird>,
-    index: usize,
-) -> Result<serenity::Client> {
-    let builder = serenity::Client::builder(token, INTENTS).event_handler(WorkerLog(index));
-    Ok(songbird::serenity::register_with(builder, manager).await?)
 }

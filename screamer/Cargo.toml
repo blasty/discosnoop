@@ -1,0 +1,15 @@
+[package]
+name = "screamer"
+version = "0.1.0"
+edition = "2024"
+
+# Deliberately none of the server's stack: no serenity, no songbird, no axum, no tokio.
+# cpal runs audio on its own thread, so a blocking WebSocket and an mpsc are enough.
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+cpal = "0.18.1"
+discosnoop-proto = { workspace = true }
+getrandom = "0.4.3"
+opus2 = { workspace = true }
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }

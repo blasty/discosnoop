@@ -19,6 +19,25 @@ Discord VC ──(RTP/Opus, DAVE E2EE)──> discosnoop
 
 Roughly 300 ms end to end: 40 ms Discord + 20 ms mix + network + a 200 ms jitter buffer.
 
+## Two ways in
+
+| | Discord bot | screamer |
+|---|---|---|
+| Audio | a whole voice channel, mixed | your microphone |
+| Needs | a bot in a VC, consent notice | nothing but a key |
+| Latency | ~300 ms | ~250 ms (no Discord hop) |
+| Good for | group audio | one person at a desk |
+
+Both land on the same `/scream/<slug>`, and starting one takes the slug over from the
+other — listeners follow automatically in either direction.
+
+```
+discosnoop/
+├── proto/       id derivation (argon2id) shared by both binaries
+├── server/      the bot, the web player, the push endpoint, the API
+└── screamer/    the local mic client — no Discord, no axum, no tokio
+```
+
 ## Commands
 
 | Command | Who | Does |
@@ -28,6 +47,8 @@ Roughly 300 ms end to end: 40 ms Discord + 20 ms mix + network + a 200 ms jitter
 | `/scream-bind <user> <slug>` | admins | Allow a user to scream, under a slug |
 | `/scream-unbind <user>` | admins | Revoke |
 | `/scream-bindings` | admins | List who may scream, and where |
+| `/scream-allow <id> [slug]` | admins | Allow a screamer key; slug defaults to the id |
+| `/scream-disallow <id>` | admins | Revoke a screamer key |
 
 **Bindings are the authorization list.** An unbound user cannot scream at all. The slug
 is a shellglass session slug, so `/scream/doskop` carries the audio and embeds the
@@ -58,8 +79,74 @@ stopping without leaving.
 (Discord's "Invite to Voice" can't drive this: it mints an invite link or pings a human,
 and no gateway event reaches a bot. Auto-join keys off `VOICE_STATE_UPDATE` instead.)
 
-Bindings are the only persistent state: `$XDG_STATE_HOME/discosnoop/bindings.json`
-(or `--bindings <path>`, or systemd's `StateDirectory`).
+The registry is the only persistent state: `$XDG_STATE_HOME/discosnoop/registry.json`
+(or `--registry <path>`, or systemd's `StateDirectory`). The slug is its primary key:
+
+```json
+{"version": 1, "users": {"doskop": {"discord_uid": "…", "session_id": "…"}}}
+```
+
+Either credential resolves to the same slug, so you can scream from Discord *or* from
+your desk at the same URL. Both are optional and set independently.
+
+## screamer — the local mic client
+
+```sh
+screamer gen-key                   # mint a key; give the ID to an admin, never the key
+screamer print-id                  # the id of an existing key (reads SCREAMER_KEY)
+screamer list-devices
+SCREAMER_KEY=… screamer --server https://sl0p.foo
+```
+
+An admin runs `/scream-allow <id>` (or `PUT /api/users/<slug>`), and you're live. The
+server resolves your key to a slug and tells you where you landed, so renaming a slug
+never means reconfiguring the client.
+
+screamer requests **48 kHz** and fails with a clear message rather than resampling —
+`list-devices` says which devices can do it, and why the others can't. Mono inputs are
+duplicated to stereo.
+
+## Keys and ids
+
+An id is `hex(argon2id(key))`: one-way, so it is safe in a config file, an allow-list,
+or a URL. You hand out the **id**; the key never leaves your machine.
+
+Push keys and API keys live in separate salt domains, so one secret used for both
+yields two unrelated ids.
+
+**`--id-salt`** mixes a per-deployment extension into every derivation. It is *not* a
+secret, but it **must match** everywhere: server, `gen-key`, `print-id`, and screamer.
+Mismatch means every push is a 403 and every printed id is wrong — if that happens,
+compare `print-id` against `GET /api/users`. Changing it invalidates every registered
+id, which is also a deliberate revocation lever. Empty (the default) is the un-extended
+derivation, so ids minted before you set one keep working.
+
+## Management API
+
+For sl0p.foo's enrollment script: register users with no admin in Discord.
+
+```sh
+discosnoop gen-key --api                     # then pass the id to --api-allow
+discosnoop run --api-allow <id> …
+```
+
+`Authorization: Bearer <key>` on every request. **No `--api-allow` entries disables the
+API entirely** — it never fails open.
+
+| Route | Does |
+|---|---|
+| `GET /api/users` | List every registration |
+| `GET /api/users/{slug}` | One entry |
+| `PUT /api/users/{slug}` | Upsert `{discord_uid?, session_id?}` |
+| `DELETE /api/users/{slug}` | Remove it |
+
+`PUT` **merges**: an absent field is left alone, an explicit `null` clears it. That is
+what lets enrollment write `discord_uid` at signup and `session_id` later without either
+call clobbering the other.
+
+A credential already registered to another slug returns **409** naming that slug, rather
+than silently stealing it. (The Discord commands move it instead — a human admin can see
+the result, a script can't.)
 
 ## Concurrency and the bot pool
 
@@ -101,19 +188,20 @@ disk** — pure passthrough, never a recording service.
 ## Build
 
 ```sh
-cd player && npm ci && npm run build && cd ..   # optional; a prebuilt dist is committed
-cargo build --release
+cd server/player && npm ci && npm run build && cd ../..   # optional; a prebuilt dist is committed
+cargo build --workspace --release
 ```
 
-`build.rs` compiles `player/player.ts` when a local toolchain is present, and otherwise
+`build.rs` compiles `server/player/player.ts` when a local toolchain is present, and otherwise
 bakes the committed `player/dist/player.js`, so a release build needs no Node.
 
 ## Run
 
 ```sh
-DISCORD_TOKEN=… cargo run
-DISCORD_TOKEN=… GUILD_ID=… cargo run      # dev: instant slash commands in one guild
-cargo run -- --test-tone doskop           # no Discord: a 440 Hz tone on :8081
+DISCORD_TOKENS=… cargo run -p discosnoop
+DISCORD_TOKENS=… GUILD_ID=… cargo run -p discosnoop      # dev: instant slash commands
+cargo run -p discosnoop -- test-tone doskop              # no Discord: a 440 Hz tone
+cargo run -p discosnoop -- --help
 ```
 
 `GUILD_ID` registers commands to a single guild, which is instant. Global registration
@@ -122,8 +210,8 @@ cargo run -- --test-tone doskop           # no Discord: a 440 Hz tone on :8081
 ## Test
 
 ```sh
-cargo test                 # mixer, rooms, bindings, takeover
-cd player && npm test      # jitter buffer
+cargo test --workspace            # ids, registry, rooms, takeover, API, push caps
+cd server/player && npm test      # jitter buffer
 ```
 
 ## Deploy

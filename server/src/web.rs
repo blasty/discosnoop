@@ -7,20 +7,20 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
 use axum::{
+    Router,
     extract::{
-        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
         Path, State,
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::get,
-    Router,
 };
 use bytes::Bytes;
 use tokio::sync::broadcast;
@@ -42,6 +42,14 @@ pub struct Room {
     /// Set when a newer `/scream` took this slug, so listeners can be told the
     /// difference between "broadcast ended" and "broadcast moved".
     replaced: Arc<AtomicBool>,
+}
+
+impl Room {
+    /// True once a newer producer claimed this slug. A push loop checks it to learn it
+    /// was taken over — otherwise it would keep sending into a room nobody reads.
+    pub fn replaced(&self) -> bool {
+        self.replaced.load(Ordering::Relaxed)
+    }
 }
 
 /// The rooms fed by one voice call.
@@ -108,7 +116,10 @@ impl Rooms {
     /// must not evict the new owner.
     pub fn release(&self, slug: &str, room: &Room) {
         let mut map = self.0.write().unwrap();
-        if map.get(slug).is_some_and(|cur| cur.tx.same_channel(&room.tx)) {
+        if map
+            .get(slug)
+            .is_some_and(|cur| cur.tx.same_channel(&room.tx))
+        {
             map.remove(slug);
         }
     }
@@ -118,15 +129,30 @@ impl Rooms {
     }
 }
 
-pub fn router(rooms: Rooms) -> Router {
+/// Everything the public routes need. `/push` resolves a key to a slug, so the registry
+/// and the salt come along; the preempt channel tells the bot it lost a slug.
+#[derive(Clone)]
+pub struct AppState {
+    pub rooms: Rooms,
+    pub registry: Arc<crate::registry::Registry>,
+    pub id_salt: String,
+    /// Slugs claimed by a pusher, so the bot can tear down a Discord broadcast that just
+    /// lost one. Without it the bot sits in the voice channel encoding into an orphaned
+    /// room, believing it is live.
+    pub preempt: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
+pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/scream/{slug}", get(page))
         .route("/scream/{slug}/player.js", get(player_js))
         .route("/ws/{slug}", get(listen))
-        .with_state(rooms)
+        .route("/push", get(push))
+        .with_state(state)
 }
 
-async fn page(Path(slug): Path<String>, State(rooms): State<Rooms>) -> Response {
+async fn page(Path(slug): Path<String>, State(state): State<AppState>) -> Response {
+    let rooms = state.rooms;
     if rooms.get(&slug).is_none() {
         return (StatusCode::NOT_FOUND, "nobody is screaming here").into_response();
     }
@@ -145,10 +171,10 @@ async fn player_js() -> Response {
 
 async fn listen(
     Path(slug): Path<String>,
-    State(rooms): State<Rooms>,
+    State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(room) = rooms.get(&slug) else {
+    let Some(room) = state.rooms.get(&slug) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     // Subscribe here and hand the pump only a Receiver: a broadcast channel closes
@@ -170,7 +196,7 @@ async fn pump(
                 if socket.send(Message::Binary(frame)).await.is_err() {
                     return; // listener went away
                 }
-            },
+            }
             // Slow listener. Dropping frames is correct for live audio — never buffer
             // to catch up, that just adds permanent latency.
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -187,9 +213,120 @@ async fn pump(
                     })))
                     .await;
                 return;
-            },
+            }
         }
     }
+}
+
+/// Largest Opus frame we relay. Matches `MAX_PACKET` in `audio.rs`; libopus never
+/// exceeds it at any sane bitrate, so anything bigger is a bug or an attack.
+const MAX_FRAME: usize = 4000;
+/// Frames per second a pusher may sustain. 50 is the real cadence; the slack absorbs
+/// scheduling jitter without letting one client flood every listener's socket.
+const MAX_FPS: u32 = 60;
+
+/// A local screamer pushing Opus straight in — no Discord.
+///
+/// The slug is **not** in the path: the client knows its key, not its alias, so the
+/// server resolves it. That is what lets an admin rename a slug without the client
+/// changing anything.
+async fn push(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let secret = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(secret) = secret else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "expected `Authorization: Bearer <key>`",
+        )
+            .into_response();
+    };
+    let id = discosnoop_proto::push_id_ext(secret, &state.id_salt);
+    let Some(slug) = state.registry.slug_for_session(&id) else {
+        return (
+            StatusCode::FORBIDDEN,
+            "key not registered (ask an admin for `/scream-allow`, and check --id-salt)",
+        )
+            .into_response();
+    };
+
+    ws.on_upgrade(move |socket| receive(socket, state, slug))
+}
+
+async fn receive(mut socket: WebSocket, state: AppState, slug: String) {
+    let (room, evicted) = state.rooms.claim(&slug);
+    if evicted.is_some() {
+        // We may have just taken the slug off a live Discord broadcast. Tell the bot, or
+        // it stays in the voice channel encoding into a room with no listeners.
+        let _ = state.preempt.send(slug.clone());
+    }
+    println!("push: {} streaming", discosnoop_proto::neuter(&slug));
+
+    let url = format!("/scream/{slug}");
+    if socket.send(Message::Text(url.into())).await.is_err() {
+        return;
+    }
+
+    let mut window = tokio::time::Instant::now();
+    let mut in_window = 0u32;
+
+    while let Some(Ok(msg)) = socket.recv().await {
+        // A newer producer claimed this slug; our frames now go nowhere.
+        if room.replaced() {
+            let _ = socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: CLOSE_REPLACED,
+                    reason: "taken over by another broadcast".into(),
+                })))
+                .await;
+            break;
+        }
+
+        let Message::Binary(frame) = msg else {
+            continue; // pings, text — ignore rather than close
+        };
+
+        // Trust boundary: these bytes reach every listener untouched. Cap size and rate
+        // so one client can't flood or wedge them. Contents stay unvalidated — garbage
+        // fails in one listener's decoder and nowhere else.
+        if frame.len() > MAX_FRAME {
+            let _ = close(&mut socket, 1009, "frame too large").await;
+            break;
+        }
+        if window.elapsed() >= std::time::Duration::from_secs(1) {
+            window = tokio::time::Instant::now();
+            in_window = 0;
+        }
+        in_window += 1;
+        if in_window > MAX_FPS {
+            let _ = close(&mut socket, 1008, "sending too fast").await;
+            break;
+        }
+
+        // No listeners is not an error.
+        drop(room.tx.send(frame));
+    }
+
+    state.rooms.release(&slug, &room);
+    println!("push: {} stopped", discosnoop_proto::neuter(&slug));
+}
+
+async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) -> Result<(), axum::Error> {
+    eprintln!("push rejected: {reason}");
+    socket
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await
 }
 
 #[cfg(test)]

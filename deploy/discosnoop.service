@@ -9,12 +9,18 @@ Wants=network-online.target
 # simultaneous broadcast per server, and must be invited to each server itself.
 EnvironmentFile=/etc/discosnoop.env
 
-# systemd creates and owns /var/lib/discosnoop and exports STATE_DIRECTORY, which
-# the binary prefers over $XDG_STATE_HOME. Bindings survive redeploys without
-# needing a HOME, which a hardened unit does not have.
+# systemd creates and owns /var/lib/discosnoop and exports STATE_DIRECTORY, which the
+# binary prefers over $XDG_STATE_HOME. registry.json survives redeploys without needing
+# a HOME, which a hardened unit does not have.
 StateDirectory=discosnoop
 
-ExecStart=/usr/local/bin/discosnoop --bind 127.0.0.1:8081 --base-url https://sl0p.foo
+# --api-allow enables the management API for the enrollment script (repeat per key id
+# from `discosnoop gen-key --api`); with none, the API is disabled. --id-salt must match
+# every client and every `print-id`, or ids differ and pushes 403.
+ExecStart=/usr/local/bin/discosnoop run \
+    --bind 127.0.0.1:8081 \
+    --base-url https://sl0p.foo \
+    --api-allow ${DISCOSNOOP_API_ID}
 Restart=on-failure
 RestartSec=5s
 

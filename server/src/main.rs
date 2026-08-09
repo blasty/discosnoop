@@ -69,6 +69,9 @@ async fn serve(
         allowed: Arc::new(args.api_allow.iter().cloned().collect::<HashSet<_>>()),
         id_salt: args.id_salt.id_salt.clone(),
     };
+    if !args.cors_origin.is_empty() {
+        println!("CORS: embeddable from {}", args.cors_origin.join(", "));
+    }
     if api_state.allowed.is_empty() {
         println!("management API disabled (no --api-allow)");
     } else {
@@ -83,6 +86,7 @@ async fn serve(
         registry,
         id_salt: args.id_salt.id_salt.clone(),
         preempt,
+        cors: web::cors(&args.cors_origin),
     })
     .merge(api::router(api_state));
 

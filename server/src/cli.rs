@@ -75,6 +75,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub registry: Option<std::path::PathBuf>,
 
+    /// Origin allowed to embed the player from another origin — sets CORS on the page
+    /// and player.js, which is what an embedding site fetches. Repeat for several, or
+    /// `*` for any (no route uses credentials, and both are already public to anyone
+    /// with the slug). Not needed when the embed is same-origin, e.g. a reverse proxy
+    /// mounting this under the host's own domain. Off by default.
+    #[arg(long = "cors-origin", value_name = "ORIGIN")]
+    pub cors_origin: Vec<String>,
+
     /// Allow a management-API key by id (from `print-id --api`). Repeatable.
     ///
     /// With none, the API is disabled — never fail open.

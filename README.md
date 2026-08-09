@@ -147,6 +147,7 @@ assumptions, so any UI can drive it:
 ```html
 <script type="module">
 import { ScreamPlayer, isSupported } from "https://sl0p.foo/player.js";
+// or "/audio/player.js", or "../player.js" — see `server` below
 
 const player = new ScreamPlayer("doskop", {
   onState: (s) => console.log(s),   // connecting | live | following | ended
@@ -167,9 +168,24 @@ button.onclick = () => player.start();
 | `player.state` | current `State` |
 | `isSupported()` | false when the browser has no WebCodecs |
 
-`server` defaults to the page's own origin; set it to embed from elsewhere (the server
-sends no CORS headers today, so cross-origin needs a reverse proxy putting both on one
-origin).
+`server` says where discosnoop is mounted, and accepts absolute (`https://sl0p.foo`) or
+relative (`/audio/`, `../`) values — relative resolves against the module's own URL.
+
+You rarely need it: the default is the directory `player.js` was served from, so a
+**subpath mount works with no configuration**. Loading `/audio/player.js` finds the
+socket at `/audio/ws/<slug>`, where a hardcoded origin would have looked for `/ws/<slug>`
+and failed. The built-in page imports `../player.js` for the same reason.
+
+To embed from a *different* origin, start the server with `--cors-origin`:
+
+```sh
+discosnoop run --cors-origin https://example.com     # repeat for several, or `*` for any
+```
+
+That sets CORS on the page and `player.js` — what an embedding site fetches — and on
+nothing else. `/push` and `/api/*` carry a bearer key and are never exposed to a browser
+from another origin. WebSockets don't use CORS at all, so `/ws/` needs no flag. Off by
+default: same-origin only.
 
 `following` means a newer broadcast claimed the slug — the player reconnects to it by
 itself, and listeners don't need to reload.

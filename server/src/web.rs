@@ -140,15 +140,51 @@ pub struct AppState {
     /// lost one. Without it the bot sits in the voice channel encoding into an orphaned
     /// room, believing it is live.
     pub preempt: tokio::sync::mpsc::UnboundedSender<String>,
+    /// From `--cors-origin`; `None` means same-origin only.
+    pub cors: Option<tower_http::cors::CorsLayer>,
+}
+
+/// CORS for the routes an external page fetches, or `None` for same-origin only.
+///
+/// A single `*` allows any origin — safe here because no route uses credentials, and
+/// everything CORS applies to is already public to anyone holding the slug. Otherwise
+/// only the listed origins are echoed.
+///
+/// Not applied to `/push` or `/api/*`: those carry a bearer key, and a browser has no
+/// business calling them.
+pub fn cors(origins: &[String]) -> Option<tower_http::cors::CorsLayer> {
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+    if origins.is_empty() {
+        return None;
+    }
+    let allow = if origins.iter().any(|o| o == "*") {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::list(origins.iter().filter_map(|o| o.parse().ok()))
+    };
+    Some(
+        CorsLayer::new()
+            .allow_methods([axum::http::Method::GET])
+            .allow_origin(allow),
+    )
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/scream/{slug}", get(page))
-        // One stable URL, not one per slug: it's the same file every time, and an
-        // external page embedding the player shouldn't have to build a path from a slug
-        // it may not even know yet.
+    // WebSockets don't use CORS at all — the browser sends an Origin header and the
+    // server may check it, but there's no preflight — so only the fetched assets need
+    // the layer. It goes on player.js and the page, which is what an embedding site
+    // actually loads cross-origin.
+    //
+    // `/player.js` is one stable URL rather than one per slug: it's the same file every
+    // time, and an embedding page shouldn't have to build a path from a slug it may not
+    // know yet.
+    let embeddable = Router::new()
         .route("/player.js", get(player_js))
+        .route("/scream/{slug}", get(page))
+        .layer(state.cors.clone().unwrap_or_default());
+
+    Router::new()
+        .merge(embeddable)
         .route("/ws/{slug}", get(listen))
         .route("/push", get(push))
         .with_state(state)

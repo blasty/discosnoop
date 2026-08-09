@@ -56,6 +56,13 @@ class Sink extends AudioWorkletProcessor {
 }
 registerProcessor("sink", Sink);
 `;
+export function wsUrl(server, moduleUrl, slug) {
+    const raw = server ?? ".";
+    const base = new URL(raw.endsWith("/") ? raw : `${raw}/`, moduleUrl);
+    const url = new URL(`ws/${slug}`, base);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    return url.href;
+}
 export class ScreamPlayer {
     slug;
     opts;
@@ -130,8 +137,7 @@ export class ScreamPlayer {
         this.node?.port.postMessage(chans, [chans[0].buffer, chans[1].buffer]);
     }
     wsUrl() {
-        const base = this.opts.server ?? location.origin;
-        return `${base.replace(/^http/, "ws").replace(/\/$/, "")}/ws/${this.slug}`;
+        return wsUrl(this.opts.server, import.meta.url, this.slug);
     }
     connect() {
         const ws = new WebSocket(this.wsUrl());

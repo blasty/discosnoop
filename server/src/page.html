@@ -51,7 +51,10 @@ button:disabled { opacity:.45; cursor:default; }
 <!-- This page drives the same public API any other site would use, so the embedding
      path is the tested one rather than a second implementation that can rot. -->
 <script type="module">
-import { ScreamPlayer, isSupported } from "/player.js";
+// Relative, not "/player.js": this page is served at <mount>/scream/<slug>, so ".."
+// lands on the mount root whether that is / or /audio/. An absolute path would break
+// the moment discosnoop sits behind a subpath.
+import { ScreamPlayer, isSupported } from "../player.js";
 
 const button = document.getElementById("unmute");
 const status = document.getElementById("status");

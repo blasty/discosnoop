@@ -36,7 +36,13 @@ export type State =
   | "ended";
 
 export interface ScreamOptions {
-  /** Origin of the discosnoop server. Defaults to the page's own origin. */
+  /**
+   * Where discosnoop is mounted. Absolute (`https://sl0p.foo`) or relative
+   * (`/audio/`, `../`) — relative resolves against this module's own URL.
+   *
+   * The default needs no configuration even behind a subpath: the module knows where it
+   * was served from, so loading `/audio/player.js` finds the socket at `/audio/ws/…`.
+   */
   server?: string;
   /** 20 ms frames buffered before playback starts. Default 10 (200 ms). */
   jitterFrames?: number;
@@ -119,6 +125,27 @@ class Sink extends AudioWorkletProcessor {
 }
 registerProcessor("sink", Sink);
 `;
+
+/**
+ * Resolve the WebSocket URL for a slug.
+ *
+ * `server` may be absolute or relative, and defaults to the directory this module was
+ * served from — so discosnoop mounted at `/audio/` works with no configuration, which
+ * a hardcoded `location.origin + "/ws/"` could never do.
+ *
+ * A trailing slash is forced first: without it `new URL()` treats the last segment as a
+ * file and drops it, turning `/audio` into `/ws/x` instead of `/audio/ws/x`.
+ *
+ * Exported for tests — it is pure, and every part of it is a thing that silently
+ * resolves to the wrong host or path when wrong.
+ */
+export function wsUrl(server: string | undefined, moduleUrl: string, slug: string): string {
+  const raw = server ?? ".";
+  const base = new URL(raw.endsWith("/") ? raw : `${raw}/`, moduleUrl);
+  const url = new URL(`ws/${slug}`, base);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.href;
+}
 
 /** Plays one slug's broadcast. Create it whenever; `start()` needs a user gesture. */
 export class ScreamPlayer {
@@ -209,8 +236,7 @@ export class ScreamPlayer {
   }
 
   private wsUrl(): string {
-    const base = this.opts.server ?? location.origin;
-    return `${base.replace(/^http/, "ws").replace(/\/$/, "")}/ws/${this.slug}`;
+    return wsUrl(this.opts.server, import.meta.url, this.slug);
   }
 
   private connect(): void {

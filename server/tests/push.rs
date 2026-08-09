@@ -14,6 +14,10 @@ struct Server {
 }
 
 async fn spawn(slug: &str) -> Server {
+    spawn_with(slug, None).await
+}
+
+async fn spawn_with(slug: &str, cors: Option<&[&str]>) -> Server {
     let key = "test-push-key";
     let id = discosnoop_proto::push_id(key);
 
@@ -31,6 +35,9 @@ async fn spawn(slug: &str) -> Server {
         registry,
         id_salt: String::new(),
         preempt,
+        cors: cors.map(|o| {
+            discosnoop::web::cors(&o.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        }),
     });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -142,4 +149,50 @@ fn drained_to_close(sock: &mut Sock) -> bool {
         }
     }
     false
+}
+
+/// Which routes are embeddable from another origin — and, more importantly, which are
+/// not. `/push` and `/api/*` carry a bearer key and a browser has no business calling
+/// them, so a wildcard here must never reach them.
+#[tokio::test(flavor = "multi_thread")]
+async fn cors_covers_the_embeddable_routes_only() {
+    let s = spawn_with("corsy", Some(&["https://example.com"])).await;
+    assert!(
+        allows_origin(s.addr, "/player.js"),
+        "player.js is what an embedding page imports; it must be embeddable"
+    );
+    assert!(
+        allows_origin(s.addr, "/scream/corsy"),
+        "the page is embeddable too"
+    );
+    assert!(
+        !allows_origin(s.addr, "/push"),
+        "/push takes a bearer key — never expose it to another origin"
+    );
+
+    // And with no --cors-origin, nothing is.
+    let plain = spawn("corsless").await;
+    assert!(
+        !allows_origin(plain.addr, "/player.js"),
+        "same-origin only by default"
+    );
+}
+
+/// Does a cross-origin GET come back with an allow header? A hand-rolled request over
+/// TcpStream rather than shelling out to curl, so this works the same on the Windows CI
+/// runner and needs no dependency.
+fn allows_origin(addr: SocketAddr, path: &str) -> bool {
+    use std::io::{Read as _, Write as _};
+    let mut sock = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        sock,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://example.com\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut buf = Vec::new();
+    let _ = sock.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf)
+        .to_lowercase()
+        .contains("access-control-allow-origin")
 }

@@ -222,6 +222,7 @@ API entirely** — it never fails open.
 
 | Route | Does |
 |---|---|
+| `GET /api/rooms` | List every **live** broadcast, with its listener count |
 | `GET /api/users` | List every registration |
 | `GET /api/users/{slug}` | One entry |
 | `PUT /api/users/{slug}` | Upsert `{discord_uid?, session_id?}` |
@@ -230,6 +231,17 @@ API entirely** — it never fails open.
 `PUT` **merges**: an absent field is left alone, an explicit `null` clears it. That is
 what lets enrollment write `discord_uid` at signup and `session_id` later without either
 call clobbering the other.
+
+`GET /api/rooms` answers the other question — not who *may* scream, but who is:
+
+```json
+[{"slug":"doskop","listeners":3}]
+```
+
+A site that offers a listen button beside something else needs this before it mounts a
+player. The alternative is opening a socket per candidate slug to see which ones 404 —
+a connection each, and a race against a broadcast starting. One poll covers the whole
+deployment.
 
 A credential already registered to another slug returns **409** naming that slug, rather
 than silently stealing it. (The Discord commands move it instead — a human admin can see

@@ -66,6 +66,7 @@ async fn serve(
 
     let api_state = api::ApiState {
         registry: registry.clone(),
+        rooms: rooms.clone(),
         allowed: Arc::new(args.api_allow.iter().cloned().collect::<HashSet<_>>()),
         id_salt: args.id_salt.id_salt.clone(),
     };

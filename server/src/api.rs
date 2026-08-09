@@ -26,6 +26,9 @@ use crate::registry::{Conflict, Entry, Registry};
 #[derive(Clone)]
 pub struct ApiState {
     pub registry: Arc<Registry>,
+    /// Live rooms, for `/api/rooms`. The registry says who *may* scream; only this
+    /// knows who currently is.
+    pub rooms: crate::web::Rooms,
     /// Allowed API ids from `--api-allow`. Empty means the API is disabled entirely,
     /// which is the safe default for a deployment that never asked for it.
     pub allowed: Arc<HashSet<String>>,
@@ -35,6 +38,7 @@ pub struct ApiState {
 
 pub fn router(state: ApiState) -> Router {
     Router::new()
+        .route("/api/rooms", get(rooms))
         .route("/api/users", get(list))
         .route(
             "/api/users/{slug}",
@@ -97,6 +101,36 @@ fn view(slug: String, e: Entry) -> UserView {
         discord_uid: e.discord_uid,
         session_id: e.session_id,
     }
+}
+
+/// One live broadcast.
+#[derive(Serialize)]
+struct RoomView {
+    slug: String,
+    listeners: usize,
+}
+
+/// Who is on air right now, and how many people are hearing them.
+///
+/// A site that shows a "listen" button next to something else needs this before it
+/// mounts a player: without it the only way to ask is to open a socket per slug and see
+/// which ones 404, which is a connection per candidate and a race besides. One poll
+/// answers for the whole deployment.
+///
+/// Behind the same bearer key as the rest of the API rather than public, because a
+/// deployment that never asked for an API should not start answering questions about
+/// its users. A public status page proxies this the same way it proxies anything else.
+async fn rooms(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authorize(&state, &headers) {
+        return r;
+    }
+    let rooms: Vec<RoomView> = state
+        .rooms
+        .list()
+        .into_iter()
+        .map(|(slug, listeners)| RoomView { slug, listeners })
+        .collect();
+    Json(rooms).into_response()
 }
 
 async fn list(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -213,6 +247,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         ApiState {
             registry: Arc::new(Registry::load(path).unwrap()),
+            rooms: crate::web::Rooms::default(),
             allowed: Arc::new(allowed.iter().map(|s| s.to_string()).collect()),
             id_salt: String::new(),
         }

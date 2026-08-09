@@ -127,6 +127,22 @@ impl Rooms {
     fn get(&self, slug: &str) -> Option<Room> {
         self.0.read().unwrap().get(slug).cloned()
     }
+
+    /// Every live slug with its listener count, sorted by slug.
+    ///
+    /// A receiver is exactly one connected listener: `claim` keeps only the Sender, and
+    /// `listen` is the sole subscriber, so nothing internal inflates the count.
+    pub fn list(&self) -> Vec<(String, usize)> {
+        let mut out: Vec<_> = self
+            .0
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(slug, room)| (slug.clone(), room.tx.receiver_count()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0)); // a HashMap's order would differ every poll
+        out
+    }
 }
 
 /// Everything the public routes need. `/push` resolves a key to a slug, so the registry
@@ -407,6 +423,31 @@ mod tests {
             Err(broadcast::error::RecvError::Closed)
         ));
         assert!(replaced.load(Ordering::Relaxed), "should close with 4000");
+    }
+
+    #[test]
+    fn list_reports_live_slugs_and_their_listeners() {
+        // What a status poller reads: who is live, and how many people are hearing it.
+        let rooms = Rooms::default();
+        assert!(rooms.list().is_empty());
+
+        let (doskop, _) = rooms.claim("doskop");
+        rooms.claim("blasty");
+        let _l1 = doskop.tx.subscribe();
+        let _l2 = doskop.tx.subscribe();
+
+        // Sorted, so a caller diffing successive polls doesn't see phantom churn from
+        // HashMap iteration order.
+        assert_eq!(
+            rooms.list(),
+            vec![("blasty".to_string(), 0), ("doskop".to_string(), 2)]
+        );
+
+        drop(_l1);
+        assert_eq!(rooms.list()[1].1, 1, "a listener leaving is visible");
+
+        rooms.release("doskop", &doskop);
+        assert_eq!(rooms.list(), vec![("blasty".to_string(), 0)]);
     }
 
     #[test]

@@ -145,7 +145,10 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/scream/{slug}", get(page))
-        .route("/scream/{slug}/player.js", get(player_js))
+        // One stable URL, not one per slug: it's the same file every time, and an
+        // external page embedding the player shouldn't have to build a path from a slug
+        // it may not even know yet.
+        .route("/player.js", get(player_js))
         .route("/ws/{slug}", get(listen))
         .route("/push", get(push))
         .with_state(state)

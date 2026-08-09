@@ -1,17 +1,55 @@
 // The listener side of a scream: WebSocket -> AudioDecoder -> AudioWorklet.
 //
-// Discord voice is already Opus 48 kHz stereo in 20 ms frames, and WebCodecs decodes
-// exactly that, so nothing here transcodes. The only real work is absorbing network
-// jitter without ever stalling the audio graph.
+// Discord voice and screamer both send Opus 48 kHz stereo in 20 ms frames, and WebCodecs
+// decodes exactly that, so nothing here transcodes. The only real work is absorbing
+// network jitter without ever stalling the audio graph.
+//
+// This is a LIBRARY, not a page. It touches no DOM and reads no globals, so any UI can
+// drive it — the built-in page at /scream/<slug> is just one consumer, and deliberately
+// a small one, so the public API stays the tested path:
+//
+//   import { ScreamPlayer } from "/player.js";
+//
+//   const player = new ScreamPlayer("doskop", {
+//     onState: (s) => console.log(s),       // connecting | live | following | ended
+//     onLevel: (peak) => meter(peak),       // 0..1, per decoded frame
+//   });
+//   button.onclick = () => player.start();  // must be a user gesture (autoplay policy)
 
 /** 20 ms frames held before playback starts. 10 = 200 ms. Lower until it crackles. */
 const JITTER_FRAMES = 10;
 /** Opus frame duration in microseconds — the decoder needs monotonic timestamps. */
 const FRAME_US = 20_000;
-/** Close code the server sends when a newer /scream claimed this slug. */
+/** Close code the server sends when a newer broadcast claimed this slug. */
 const CLOSE_REPLACED = 4000;
-/** Pause before following a takeover, so the new call has finished connecting. */
+/** Pause before following a takeover, so the new producer has finished connecting. */
 const RETRY_MS = 400;
+
+export type State =
+  /** Socket opening, or buffering before audio starts. */
+  | "connecting"
+  /** Frames arriving. */
+  | "live"
+  /** Taken over by a newer broadcast on the same slug; reconnecting to it. */
+  | "following"
+  /** Broadcast finished, or `stop()` was called. Terminal. */
+  | "ended";
+
+export interface ScreamOptions {
+  /** Origin of the discosnoop server. Defaults to the page's own origin. */
+  server?: string;
+  /** 20 ms frames buffered before playback starts. Default 10 (200 ms). */
+  jitterFrames?: number;
+  onState?: (state: State) => void;
+  /** Peak amplitude of the frame just decoded, 0..1. Roughly 50 calls/second. */
+  onLevel?: (peak: number) => void;
+  onError?: (error: Error) => void;
+}
+
+/** False when the browser has no WebCodecs, in which case nothing here will work. */
+export function isSupported(): boolean {
+  return typeof AudioDecoder !== "undefined";
+}
 
 /**
  * The jitter buffer, living inside the audio worklet.
@@ -82,99 +120,131 @@ class Sink extends AudioWorkletProcessor {
 registerProcessor("sink", Sink);
 `;
 
-function ui() {
-  return {
-    button: document.getElementById("unmute") as HTMLButtonElement,
-    status: document.getElementById("status") as HTMLElement,
-    level: document.getElementById("level") as HTMLElement,
-  };
-}
+/** Plays one slug's broadcast. Create it whenever; `start()` needs a user gesture. */
+export class ScreamPlayer {
+  readonly slug: string;
+  private opts: ScreamOptions;
+  private ctx?: AudioContext;
+  private ws?: WebSocket;
+  private decoder?: AudioDecoder;
+  private node?: AudioWorkletNode;
+  private ts = 0;
+  private _state: State = "ended";
 
-function main(): void {
-  const { button, status, level } = ui();
-  const slug = location.pathname.split("/")[2];
-
-  if (!("AudioDecoder" in window)) {
-    button.disabled = true;
-    status.textContent = "your browser can't scream (no WebCodecs)";
-    return;
+  constructor(slug: string, opts: ScreamOptions = {}) {
+    this.slug = slug;
+    this.opts = opts;
   }
 
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    status.textContent = "buffering…";
+  get state(): State {
+    return this._state;
+  }
 
-    // Autoplay policy: the AudioContext must be created from the click.
+  private setState(s: State): void {
+    if (s === this._state) return;
+    this._state = s;
+    this.opts.onState?.(s);
+  }
+
+  /**
+   * Start playing. Must be called from a user gesture — browsers refuse to start an
+   * AudioContext otherwise, which is also why this isn't done in the constructor.
+   */
+  async start(): Promise<void> {
+    if (this.ctx) return;
+    if (!isSupported()) throw new Error("this browser has no WebCodecs AudioDecoder");
+    this.setState("connecting");
+
     const ctx = new AudioContext({ sampleRate: 48000 });
+    this.ctx = ctx;
     const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "text/javascript" }));
     await ctx.audioWorklet.addModule(url);
     URL.revokeObjectURL(url);
 
-    const node = new AudioWorkletNode(ctx, "sink", {
+    this.node = new AudioWorkletNode(ctx, "sink", {
       outputChannelCount: [2],
-      processorOptions: { target: JITTER_FRAMES },
+      processorOptions: { target: this.opts.jitterFrames ?? JITTER_FRAMES },
     });
-    node.connect(ctx.destination);
+    this.node.connect(ctx.destination);
 
-    const decoder = new AudioDecoder({
-      output: (data: AudioData) => {
-        const n = data.numberOfFrames;
-        const chans = [new Float32Array(n), new Float32Array(n)];
-        for (let c = 0; c < 2; c++) {
-          data.copyTo(chans[c], { planeIndex: c, format: "f32-planar" });
-        }
-        data.close();
-
-        // Peak before transferring — the buffers are detached afterwards.
-        let peak = 0;
-        for (const s of chans[0]) if (Math.abs(s) > peak) peak = Math.abs(s);
-        level.style.width = `${Math.min(100, peak * 140)}%`;
-
-        node.port.postMessage(chans, [chans[0].buffer, chans[1].buffer]);
-      },
-      error: (e: Error) => {
-        status.textContent = `decode failed: ${e.message}`;
-      },
+    this.decoder = new AudioDecoder({
+      output: (data) => this.onFrame(data),
+      error: (e) => this.fail(e),
     });
-    decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
+    this.decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
 
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    let ts = 0;
+    this.connect();
+  }
 
-    const connect = () => {
-      const ws = new WebSocket(`${proto}//${location.host}/ws/${slug}`);
-      ws.binaryType = "arraybuffer";
+  /** Stop and release the audio graph. Terminal — make a new player to listen again. */
+  stop(): void {
+    this.ws?.close();
+    this.ws = undefined;
+    void this.ctx?.close();
+    this.ctx = undefined;
+    this.decoder = undefined;
+    this.node = undefined;
+    this.setState("ended");
+  }
 
-      ws.onopen = () => {
-        delete document.body.dataset.dead;
-        status.textContent = "live";
-      };
-      ws.onmessage = (e) => {
-        // Every Opus frame is independently decodable, so they're all key frames.
-        decoder.decode(
-          new EncodedAudioChunk({ type: "key", timestamp: ts, data: e.data as ArrayBuffer }),
-        );
-        ts += FRAME_US;
-      };
-      ws.onclose = (e) => {
-        level.style.width = "0";
-        // 4000 = a newer /scream took this slug. The slug doesn't move, and the room
-        // map already points at the new broadcast before the old one is torn down —
-        // so reconnecting follows it. This is the one close worth retrying; if the
-        // room is really gone the retry fails to open and lands in the branch below.
-        if (e.code === CLOSE_REPLACED) {
-          status.textContent = "following the new broadcast…";
-          setTimeout(connect, RETRY_MS);
-          return;
-        }
-        document.body.dataset.dead = "1";
-        status.textContent = "broadcast ended";
-        void ctx.close();
-      };
+  private fail(e: Error): void {
+    this.opts.onError?.(e);
+  }
+
+  private onFrame(data: AudioData): void {
+    const n = data.numberOfFrames;
+    const chans = [new Float32Array(n), new Float32Array(n)];
+    for (let c = 0; c < 2; c++) {
+      data.copyTo(chans[c], { planeIndex: c, format: "f32-planar" });
+    }
+    data.close();
+
+    if (this.opts.onLevel) {
+      // Peak before transferring — the buffers are detached afterwards.
+      let peak = 0;
+      for (const s of chans[0]) if (Math.abs(s) > peak) peak = Math.abs(s);
+      this.opts.onLevel(peak);
+    }
+    this.node?.port.postMessage(chans, [chans[0].buffer, chans[1].buffer]);
+  }
+
+  private wsUrl(): string {
+    const base = this.opts.server ?? location.origin;
+    return `${base.replace(/^http/, "ws").replace(/\/$/, "")}/ws/${this.slug}`;
+  }
+
+  private connect(): void {
+    const ws = new WebSocket(this.wsUrl());
+    this.ws = ws;
+    ws.binaryType = "arraybuffer";
+
+    ws.onopen = () => this.setState("live");
+    ws.onmessage = (e) => {
+      // Every Opus frame is independently decodable, so they're all key frames.
+      this.decoder?.decode(
+        new EncodedAudioChunk({ type: "key", timestamp: this.ts, data: e.data as ArrayBuffer }),
+      );
+      this.ts += FRAME_US;
     };
-    connect();
-  });
+    ws.onclose = (e) => {
+      if (this.ws !== ws) return; // superseded by stop() or a reconnect
+      // 4000 = a newer broadcast took this slug. The slug doesn't move, and the room map
+      // already points at the new producer before the old one is torn down — so
+      // reconnecting follows it. This is the one close worth retrying; if the room is
+      // really gone the retry fails to open and lands in the branch below.
+      if (e.code === CLOSE_REPLACED) {
+        this.setState("following");
+        setTimeout(() => {
+          if (this.ws === ws) this.connect();
+        }, RETRY_MS);
+        return;
+      }
+      this.stop();
+    };
+  }
 }
 
-// The tests import this module; only wire up the DOM in a browser.
-if (typeof document !== "undefined") main();
+/** The slug from a `/scream/<slug>` URL, for pages served by discosnoop itself. */
+export function slugFromLocation(): string {
+  return location.pathname.split("/")[2] ?? "";
+}

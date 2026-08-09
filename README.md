@@ -139,6 +139,44 @@ the pipewire-pulse server every modern desktop runs.
 ALSA comes along whether or not it's used — cpal's Linux `alsa` dependency isn't
 optional, which is also why screamer can't be a static musl binary.
 
+## Embedding the player
+
+The player is a library, not just a page. `/player.js` is an ES module with no DOM
+assumptions, so any UI can drive it:
+
+```html
+<script type="module">
+import { ScreamPlayer, isSupported } from "https://sl0p.foo/player.js";
+
+const player = new ScreamPlayer("doskop", {
+  onState: (s) => console.log(s),   // connecting | live | following | ended
+  onLevel: (peak) => meter(peak),   // 0..1, ~50 calls/second
+  onError: (e) => console.error(e),
+});
+
+// Must be a user gesture: browsers refuse to start an AudioContext otherwise.
+button.onclick = () => player.start();
+</script>
+```
+
+| | |
+|---|---|
+| `new ScreamPlayer(slug, opts)` | `opts`: `server`, `jitterFrames`, `onState`, `onLevel`, `onError` |
+| `player.start()` | begins playback; call from a user gesture |
+| `player.stop()` | tears down the audio graph; terminal |
+| `player.state` | current `State` |
+| `isSupported()` | false when the browser has no WebCodecs |
+
+`server` defaults to the page's own origin; set it to embed from elsewhere (the server
+sends no CORS headers today, so cross-origin needs a reverse proxy putting both on one
+origin).
+
+`following` means a newer broadcast claimed the slug — the player reconnects to it by
+itself, and listeners don't need to reload.
+
+The built-in page at `/scream/<slug>` uses exactly this API, so the embedding path is
+the tested one rather than a second implementation that can rot.
+
 ## Keys and ids
 
 An id is `hex(argon2id(key))`: one-way, so it is safe in a config file, an allow-list,

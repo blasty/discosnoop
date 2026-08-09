@@ -2,6 +2,9 @@ const JITTER_FRAMES = 10;
 const FRAME_US = 20_000;
 const CLOSE_REPLACED = 4000;
 const RETRY_MS = 400;
+export function isSupported() {
+    return typeof AudioDecoder !== "undefined";
+}
 export class Jitter {
     q = [];
     off = 0;
@@ -53,80 +56,107 @@ class Sink extends AudioWorkletProcessor {
 }
 registerProcessor("sink", Sink);
 `;
-function ui() {
-    return {
-        button: document.getElementById("unmute"),
-        status: document.getElementById("status"),
-        level: document.getElementById("level"),
-    };
-}
-function main() {
-    const { button, status, level } = ui();
-    const slug = location.pathname.split("/")[2];
-    if (!("AudioDecoder" in window)) {
-        button.disabled = true;
-        status.textContent = "your browser can't scream (no WebCodecs)";
-        return;
+export class ScreamPlayer {
+    slug;
+    opts;
+    ctx;
+    ws;
+    decoder;
+    node;
+    ts = 0;
+    _state = "ended";
+    constructor(slug, opts = {}) {
+        this.slug = slug;
+        this.opts = opts;
     }
-    button.addEventListener("click", async () => {
-        button.disabled = true;
-        status.textContent = "buffering…";
+    get state() {
+        return this._state;
+    }
+    setState(s) {
+        if (s === this._state)
+            return;
+        this._state = s;
+        this.opts.onState?.(s);
+    }
+    async start() {
+        if (this.ctx)
+            return;
+        if (!isSupported())
+            throw new Error("this browser has no WebCodecs AudioDecoder");
+        this.setState("connecting");
         const ctx = new AudioContext({ sampleRate: 48000 });
+        this.ctx = ctx;
         const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: "text/javascript" }));
         await ctx.audioWorklet.addModule(url);
         URL.revokeObjectURL(url);
-        const node = new AudioWorkletNode(ctx, "sink", {
+        this.node = new AudioWorkletNode(ctx, "sink", {
             outputChannelCount: [2],
-            processorOptions: { target: JITTER_FRAMES },
+            processorOptions: { target: this.opts.jitterFrames ?? JITTER_FRAMES },
         });
-        node.connect(ctx.destination);
-        const decoder = new AudioDecoder({
-            output: (data) => {
-                const n = data.numberOfFrames;
-                const chans = [new Float32Array(n), new Float32Array(n)];
-                for (let c = 0; c < 2; c++) {
-                    data.copyTo(chans[c], { planeIndex: c, format: "f32-planar" });
-                }
-                data.close();
-                let peak = 0;
-                for (const s of chans[0])
-                    if (Math.abs(s) > peak)
-                        peak = Math.abs(s);
-                level.style.width = `${Math.min(100, peak * 140)}%`;
-                node.port.postMessage(chans, [chans[0].buffer, chans[1].buffer]);
-            },
-            error: (e) => {
-                status.textContent = `decode failed: ${e.message}`;
-            },
+        this.node.connect(ctx.destination);
+        this.decoder = new AudioDecoder({
+            output: (data) => this.onFrame(data),
+            error: (e) => this.fail(e),
         });
-        decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
-        const proto = location.protocol === "https:" ? "wss:" : "ws:";
-        let ts = 0;
-        const connect = () => {
-            const ws = new WebSocket(`${proto}//${location.host}/ws/${slug}`);
-            ws.binaryType = "arraybuffer";
-            ws.onopen = () => {
-                delete document.body.dataset.dead;
-                status.textContent = "live";
-            };
-            ws.onmessage = (e) => {
-                decoder.decode(new EncodedAudioChunk({ type: "key", timestamp: ts, data: e.data }));
-                ts += FRAME_US;
-            };
-            ws.onclose = (e) => {
-                level.style.width = "0";
-                if (e.code === CLOSE_REPLACED) {
-                    status.textContent = "following the new broadcast…";
-                    setTimeout(connect, RETRY_MS);
-                    return;
-                }
-                document.body.dataset.dead = "1";
-                status.textContent = "broadcast ended";
-                void ctx.close();
-            };
+        this.decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
+        this.connect();
+    }
+    stop() {
+        this.ws?.close();
+        this.ws = undefined;
+        void this.ctx?.close();
+        this.ctx = undefined;
+        this.decoder = undefined;
+        this.node = undefined;
+        this.setState("ended");
+    }
+    fail(e) {
+        this.opts.onError?.(e);
+    }
+    onFrame(data) {
+        const n = data.numberOfFrames;
+        const chans = [new Float32Array(n), new Float32Array(n)];
+        for (let c = 0; c < 2; c++) {
+            data.copyTo(chans[c], { planeIndex: c, format: "f32-planar" });
+        }
+        data.close();
+        if (this.opts.onLevel) {
+            let peak = 0;
+            for (const s of chans[0])
+                if (Math.abs(s) > peak)
+                    peak = Math.abs(s);
+            this.opts.onLevel(peak);
+        }
+        this.node?.port.postMessage(chans, [chans[0].buffer, chans[1].buffer]);
+    }
+    wsUrl() {
+        const base = this.opts.server ?? location.origin;
+        return `${base.replace(/^http/, "ws").replace(/\/$/, "")}/ws/${this.slug}`;
+    }
+    connect() {
+        const ws = new WebSocket(this.wsUrl());
+        this.ws = ws;
+        ws.binaryType = "arraybuffer";
+        ws.onopen = () => this.setState("live");
+        ws.onmessage = (e) => {
+            this.decoder?.decode(new EncodedAudioChunk({ type: "key", timestamp: this.ts, data: e.data }));
+            this.ts += FRAME_US;
         };
-        connect();
-    });
+        ws.onclose = (e) => {
+            if (this.ws !== ws)
+                return;
+            if (e.code === CLOSE_REPLACED) {
+                this.setState("following");
+                setTimeout(() => {
+                    if (this.ws === ws)
+                        this.connect();
+                }, RETRY_MS);
+                return;
+            }
+            this.stop();
+        };
+    }
 }
-if (typeof document !== "undefined")
-    main();
+export function slugFromLocation() {
+    return location.pathname.split("/")[2] ?? "";
+}

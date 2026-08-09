@@ -48,6 +48,38 @@ button:disabled { opacity:.45; cursor:default; }
   <div id="meter"><div id="level"></div></div>
   <div id="status">click to listen</div>
 </main>
-<script type="module" src="/scream/{{slug}}/player.js"></script>
+<!-- This page drives the same public API any other site would use, so the embedding
+     path is the tested one rather than a second implementation that can rot. -->
+<script type="module">
+import { ScreamPlayer, isSupported } from "/player.js";
+
+const button = document.getElementById("unmute");
+const status = document.getElementById("status");
+const level = document.getElementById("level");
+
+if (!isSupported()) {
+  button.disabled = true;
+  status.textContent = "your browser can't scream (no WebCodecs)";
+} else {
+  const player = new ScreamPlayer("{{slug}}", {
+    onState: (s) => {
+      status.textContent = {
+        connecting: "buffering…",
+        live: "live",
+        following: "following the new broadcast…",
+        ended: "broadcast ended",
+      }[s];
+      document.body.toggleAttribute("data-dead", s === "ended");
+      if (s === "ended") level.style.width = "0";
+    },
+    onLevel: (peak) => (level.style.width = `${Math.min(100, peak * 140)}%`),
+    onError: (e) => (status.textContent = e.message),
+  });
+  button.addEventListener("click", () => {
+    button.disabled = true;
+    player.start().catch((e) => (status.textContent = e.message));
+  });
+}
+</script>
 </body>
 </html>

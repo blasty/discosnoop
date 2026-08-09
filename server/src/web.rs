@@ -228,7 +228,25 @@ async fn pump(
     replaced: Arc<AtomicBool>,
 ) {
     loop {
-        match rx.recv().await {
+        let next = tokio::select! {
+            frame = rx.recv() => frame,
+            // Nothing else here ever reads the socket, so a listener that closes cleanly
+            // goes unnoticed until a send finally fails — and on a half-closed connection
+            // that can take a long while, all of it spent pushing 50 frames/s into a
+            // socket nobody reads while holding a receiver that makes the room look
+            // busier than it is. Polling is also what lets the protocol answer the
+            // client's Close, so its handshake completes instead of hanging.
+            //
+            // Both futures are cancel-safe, which is what makes them safe to select on:
+            // a dropped `recv` loses no frame, and the broadcast receiver keeps its slot.
+            incoming = socket.recv() => match incoming {
+                // Gone, however it went: closed cleanly, or the connection broke.
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                // Listeners have nothing to say. Ignore it and keep streaming.
+                Some(Ok(_)) => continue,
+            },
+        };
+        match next {
             Ok(frame) => {
                 if socket.send(Message::Binary(frame)).await.is_err() {
                     return; // listener went away

@@ -20,6 +20,12 @@ discosnoop-proto = { workspace = true }
 getrandom = "0.4.3"
 opus2 = { workspace = true }
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# rustls 0.23 picks its crypto provider from ITS OWN cargo features, and tungstenite
+# turns none of them on. `ring` is in the tree either way (rustls pulls it), but without
+# the feature rustls refuses to choose and panics on the first TLS handshake -- so
+# `--server https://…` dies before it connects, while http:// works fine. Naming the
+# provider here is what makes an https push possible at all.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # musl-only: musl's default allocator serializes multithreaded allocation on one lock,
 # which hurts a workload that is all threads and buffers. Only the static musl artifacts

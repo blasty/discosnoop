@@ -122,7 +122,8 @@ async fn flooding_closes_the_connection() {
     let _ = push.read().unwrap();
 
     // 50 fps is the real cadence; several hundred in one burst is a client that would
-    // wedge every listener's socket.
+    // wedge every listener's socket. More than the burst allowance by 5x, and far more
+    // audio than has ever existed, so no refill can absorb it.
     for _ in 0..500 {
         if push.send(Message::Binary(vec![1u8; 8].into())).is_err() {
             break;
@@ -132,6 +133,69 @@ async fn flooding_closes_the_connection() {
         drained_to_close(&mut push),
         "server should have closed the connection"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_uplink_may_flush_its_backlog() {
+    // The bug this pins, seen in production: a per-second frame counter closed the
+    // connection on operators whose average rate never left 50 fps. One operator was
+    // ejected 16 times in 12 hours, every ejection a dropped stream for all listeners,
+    // caused by jitter their jitter buffers would have hidden completely.
+    //
+    // The mechanism is delayed, which is what made it look random: the counting window
+    // restarts on the first frame after a 1 s gap, so a stall does not trip anything
+    // when it flushes -- it ALIGNS a new window to the flush. That window then holds
+    // the clump plus a full second of ordinary audio (10 + 51 > 60), so the connection
+    // dies a second AFTER the hiccup, while the stream looks perfectly healthy. Hence
+    // the streaming that continues past the burst below: end the test at the flush and
+    // even the broken server passes.
+    let s = spawn("hiccup").await;
+    let mut push = connect_push(&s, &s.key).unwrap();
+    let _ = push.read().unwrap();
+    let (mut listen, _) = tungstenite::connect(format!("ws://{}/ws/hiccup", s.addr)).unwrap();
+    set_read_timeout(&listen, Duration::from_secs(5));
+
+    // Nearly a second of honest 50 fps audio, well inside one counting window.
+    for _ in 0..45 {
+        push.send(Message::Binary(vec![2u8; 8].into())).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Then the uplink stalls, and hands over what it held back all at once.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for _ in 0..20 {
+        push.send(Message::Binary(vec![3u8; 8].into()))
+            .expect("a backlog flush must not be treated as flooding");
+    }
+    // ...and the operator keeps talking, straight through the window the clump aligned.
+    for _ in 0..60 {
+        push.send(Message::Binary(vec![2u8; 8].into())).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The stream is still live: the listener gets every burst frame, and audio keeps
+    // flowing after it. Asserted from the LISTENER's side because that is who was hurt
+    // -- an ejected producer is a silent player, whatever the pusher's socket thinks.
+    // 4 is the end marker, so the count is exact rather than "at least one arrived".
+    push.send(Message::Binary(vec![4u8; 8].into())).unwrap();
+    let mut burst = 0;
+    loop {
+        match listen.read() {
+            Ok(Message::Binary(b)) if b[0] == 2 => continue, // the steady second
+            Ok(Message::Binary(b)) if b[0] == 3 => burst += 1,
+            Ok(Message::Binary(b)) if b[0] == 4 => break,
+            Ok(_) => continue,
+            Err(e) => panic!("producer ejected mid-hiccup: saw {burst}/20 burst frames ({e})"),
+        }
+    }
+    assert_eq!(burst, 20, "the whole backlog should have been relayed");
+}
+
+/// Bound a blocking read, so a test that is about to fail says so instead of hanging.
+fn set_read_timeout(sock: &Sock, d: Duration) {
+    match sock.get_ref() {
+        tungstenite::stream::MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(d)).unwrap(),
+        _ => unreachable!("tests connect over plain TCP"),
+    }
 }
 
 /// Read until the server closes, or time out. A close may arrive after frames the

@@ -259,8 +259,18 @@ async fn pump(
 /// exceeds it at any sane bitrate, so anything bigger is a bug or an attack.
 const MAX_FRAME: usize = 4000;
 /// Frames per second a pusher may sustain. 50 is the real cadence; the slack absorbs
-/// scheduling jitter without letting one client flood every listener's socket.
-const MAX_FPS: u32 = 60;
+/// clock drift without letting one client flood every listener's socket.
+const MAX_FPS: f64 = 60.0;
+/// Frames a pusher may deliver at ONCE, on top of the sustained rate — two seconds of
+/// audio.
+///
+/// Not generosity: a WebSocket delivers what the network held back. A 200 ms stall on
+/// the operator's uplink — the kind their listeners' jitter buffers exist to absorb, and
+/// never hear — arrives here as ten frames in one wakeup, and a second of ordinary
+/// streaming plus that clump is what a per-second counter sees as flooding. Rate and
+/// burst have to be separate numbers, because they answer different questions: "is this
+/// client sending more audio than exists?" and "did the network just hand me a lump?".
+const MAX_BURST: f64 = 100.0;
 
 /// A local screamer pushing Opus straight in — no Discord.
 ///
@@ -312,8 +322,11 @@ async fn receive(mut socket: WebSocket, state: AppState, slug: String) {
         return;
     }
 
-    let mut window = tokio::time::Instant::now();
-    let mut in_window = 0u32;
+    // Token bucket: MAX_BURST frames in hand, refilled at MAX_FPS. Sustained rate is
+    // capped exactly as before; what changes is that arriving in clumps is no longer
+    // fatal, because a clump spends savings the sender accrued by being quiet.
+    let mut tokens = MAX_BURST;
+    let mut last = tokio::time::Instant::now();
 
     while let Some(Ok(msg)) = socket.recv().await {
         // A newer producer claimed this slug; our frames now go nowhere.
@@ -338,15 +351,14 @@ async fn receive(mut socket: WebSocket, state: AppState, slug: String) {
             let _ = close(&mut socket, 1009, "frame too large").await;
             break;
         }
-        if window.elapsed() >= std::time::Duration::from_secs(1) {
-            window = tokio::time::Instant::now();
-            in_window = 0;
-        }
-        in_window += 1;
-        if in_window > MAX_FPS {
+        let now = tokio::time::Instant::now();
+        tokens = (tokens + now.duration_since(last).as_secs_f64() * MAX_FPS).min(MAX_BURST);
+        last = now;
+        if tokens < 1.0 {
             let _ = close(&mut socket, 1008, "sending too fast").await;
             break;
         }
+        tokens -= 1.0;
 
         // No listeners is not an error.
         drop(room.tx.send(frame));

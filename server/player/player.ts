@@ -24,9 +24,27 @@ const FRAME_US = 20_000;
 const CLOSE_REPLACED = 4000;
 /** Pause before following a takeover, so the new producer has finished connecting. */
 const RETRY_MS = 400;
+/** Ceiling for the reconnect backoff — a dropped producer is worth retrying often. */
+const RETRY_MAX_MS = 4_000;
+/** How long to keep chasing a broadcast that went away before calling it ended. */
+const RETRY_WINDOW_MS = 90_000;
+
+/**
+ * Pause before reconnect attempt `n` (0-based): 400, 800, 1600, 3200, 4000…
+ *
+ * Exponential, because the two reasons a broadcast drops want opposite things: a
+ * blip in the operator's uplink is back in under a second and wants an immediate
+ * retry, while a room that is really gone answers the upgrade with a 404 that
+ * fails instantly — and retrying *that* at 400 ms for the whole window is a
+ * connection storm. Exported because it is pure, and off-by-one here is invisible
+ * until it is a thundering herd.
+ */
+export function retryDelay(attempt: number): number {
+  return Math.min(RETRY_MS * 2 ** Math.max(0, attempt), RETRY_MAX_MS);
+}
 
 export type State =
-  /** Socket opening, or buffering before audio starts. */
+  /** Socket opening, or buffering before audio starts — also a reconnect after a drop. */
   | "connecting"
   /** Frames arriving. */
   | "live"
@@ -46,6 +64,11 @@ export interface ScreamOptions {
   server?: string;
   /** 20 ms frames buffered before playback starts. Default 10 (200 ms). */
   jitterFrames?: number;
+  /**
+   * How long to keep reconnecting after the broadcast drops, in ms. Default 90 000.
+   * 0 gives up on the first drop (the pre-reconnect behaviour).
+   */
+  retryWindowMs?: number;
   onState?: (state: State) => void;
   /** Peak amplitude of the frame just decoded, 0..1. Roughly 50 calls/second. */
   onLevel?: (peak: number) => void;
@@ -157,6 +180,11 @@ export class ScreamPlayer {
   private node?: AudioWorkletNode;
   private ts = 0;
   private _state: State = "ended";
+  private timer?: ReturnType<typeof setTimeout>;
+  /** Consecutive failed connects, for the backoff. Reset by a socket that opens. */
+  private attempt = 0;
+  /** When to give up on a dropped broadcast; 0 while connected. */
+  private deadline = 0;
 
   constructor(slug: string, opts: ScreamOptions = {}) {
     this.slug = slug;
@@ -179,6 +207,8 @@ export class ScreamPlayer {
    */
   async start(): Promise<void> {
     if (this.ctx) return;
+    this.attempt = 0;
+    this.deadline = 0;
     if (!isSupported()) throw new Error("this browser has no WebCodecs AudioDecoder");
     this.setState("connecting");
 
@@ -205,6 +235,10 @@ export class ScreamPlayer {
 
   /** Stop and release the audio graph. Terminal — make a new player to listen again. */
   stop(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.attempt = 0;
+    this.deadline = 0;
     this.ws?.close();
     this.ws = undefined;
     void this.ctx?.close();
@@ -244,7 +278,15 @@ export class ScreamPlayer {
     this.ws = ws;
     ws.binaryType = "arraybuffer";
 
-    ws.onopen = () => this.setState("live");
+    ws.onopen = () => {
+      this.attempt = 0;
+      this.deadline = 0;
+      // A context can be suspended out from under us (tab hidden on mobile, an OS
+      // audio interruption). Resuming an EXISTING context needs no user gesture,
+      // unlike constructing one — which is the whole reason a drop keeps the graph.
+      if (this.ctx?.state === "suspended") void this.ctx.resume();
+      this.setState("live");
+    };
     ws.onmessage = (e) => {
       // Every Opus frame is independently decodable, so they're all key frames.
       this.decoder?.decode(
@@ -260,13 +302,47 @@ export class ScreamPlayer {
       // really gone the retry fails to open and lands in the branch below.
       if (e.code === CLOSE_REPLACED) {
         this.setState("following");
-        setTimeout(() => {
-          if (this.ws === ws) this.connect();
-        }, RETRY_MS);
+        this.schedule(RETRY_MS);
         return;
       }
-      this.stop();
+      // Any other close is the broadcast going away: the producer's uplink blipped,
+      // the server restarted, the operator's voice client reconnected. All of those
+      // come back on the same slug within seconds, so this is a reconnect, not an end.
+      this.reconnect();
     };
+  }
+
+  /**
+   * Rebuild the socket, keeping the audio graph.
+   *
+   * Tearing down and re-creating the player instead (which is what stopping here
+   * forces a UI to do) means a new AudioContext, and a new context may only start
+   * from a user gesture — so a two-second network blip cost the listener a click,
+   * every time. The context, worklet and decoder outlive the socket precisely so
+   * that the gesture the listener already made keeps counting.
+   */
+  private reconnect(): void {
+    if (!this.ctx) return; // stop() already tore it down
+    const chase = this.opts.retryWindowMs ?? RETRY_WINDOW_MS;
+    const now = Date.now();
+    // Once per outage, not once per attempt: a deadline pushed forward by each
+    // failed retry is not a deadline. A socket that actually opens clears it, so a
+    // room that genuinely came back gets a full window the next time it drops.
+    if (!this.deadline) this.deadline = now + chase;
+    if (now >= this.deadline) {
+      this.stop();
+      return;
+    }
+    this.setState("connecting");
+    this.schedule(retryDelay(this.attempt++));
+  }
+
+  private schedule(ms: number): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      // stop() clears the context, and is the only thing that may cancel a retry.
+      if (this.ctx) this.connect();
+    }, ms);
   }
 }
 

@@ -2,6 +2,11 @@ const JITTER_FRAMES = 10;
 const FRAME_US = 20_000;
 const CLOSE_REPLACED = 4000;
 const RETRY_MS = 400;
+const RETRY_MAX_MS = 4_000;
+const RETRY_WINDOW_MS = 90_000;
+export function retryDelay(attempt) {
+    return Math.min(RETRY_MS * 2 ** Math.max(0, attempt), RETRY_MAX_MS);
+}
 export function isSupported() {
     return typeof AudioDecoder !== "undefined";
 }
@@ -72,6 +77,9 @@ export class ScreamPlayer {
     node;
     ts = 0;
     _state = "ended";
+    timer;
+    attempt = 0;
+    deadline = 0;
     constructor(slug, opts = {}) {
         this.slug = slug;
         this.opts = opts;
@@ -88,6 +96,8 @@ export class ScreamPlayer {
     async start() {
         if (this.ctx)
             return;
+        this.attempt = 0;
+        this.deadline = 0;
         if (!isSupported())
             throw new Error("this browser has no WebCodecs AudioDecoder");
         this.setState("connecting");
@@ -109,6 +119,10 @@ export class ScreamPlayer {
         this.connect();
     }
     stop() {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+        this.attempt = 0;
+        this.deadline = 0;
         this.ws?.close();
         this.ws = undefined;
         void this.ctx?.close();
@@ -143,7 +157,13 @@ export class ScreamPlayer {
         const ws = new WebSocket(this.wsUrl());
         this.ws = ws;
         ws.binaryType = "arraybuffer";
-        ws.onopen = () => this.setState("live");
+        ws.onopen = () => {
+            this.attempt = 0;
+            this.deadline = 0;
+            if (this.ctx?.state === "suspended")
+                void this.ctx.resume();
+            this.setState("live");
+        };
         ws.onmessage = (e) => {
             this.decoder?.decode(new EncodedAudioChunk({ type: "key", timestamp: this.ts, data: e.data }));
             this.ts += FRAME_US;
@@ -153,14 +173,32 @@ export class ScreamPlayer {
                 return;
             if (e.code === CLOSE_REPLACED) {
                 this.setState("following");
-                setTimeout(() => {
-                    if (this.ws === ws)
-                        this.connect();
-                }, RETRY_MS);
+                this.schedule(RETRY_MS);
                 return;
             }
-            this.stop();
+            this.reconnect();
         };
+    }
+    reconnect() {
+        if (!this.ctx)
+            return;
+        const chase = this.opts.retryWindowMs ?? RETRY_WINDOW_MS;
+        const now = Date.now();
+        if (!this.deadline)
+            this.deadline = now + chase;
+        if (now >= this.deadline) {
+            this.stop();
+            return;
+        }
+        this.setState("connecting");
+        this.schedule(retryDelay(this.attempt++));
+    }
+    schedule(ms) {
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => {
+            if (this.ctx)
+                this.connect();
+        }, ms);
     }
 }
 export function slugFromLocation() {
